@@ -15,9 +15,12 @@ const DOC_SELECT =
   'id, nombre, descripcion, estado, etiquetas_ids, file_size, updated_at, ultimo_paso, is_favorite, fecha_vencimiento, scan_status, scan_threat, carpeta_id, created_at, fecha_completado, numero_oficio, folio_interno, ruta_guardado, priority, es_urgente, participantes, tipo_documento_id, tipo_documento:tipo_documento_id(nombre), source_template_id, source_form_response_id, deleted_at, owner_id, tiene_codigo_acceso, legal_hold, legal_hold_status, retention_status, retention_until, lifecycle_status, trashed_at, trashed_by, restore_until';
 const WITHOUT_FORM_ORIGIN_SELECT = DOC_SELECT.replace(', source_form_response_id', '');
 const LEGACY_DOC_SELECT = WITHOUT_FORM_ORIGIN_SELECT.replace(', source_template_id', '');
+const LEGAL_HOLD_PROBE =
+  'list_hold_history:document_legal_holds!document_legal_holds_document_id_fkey(status)';
 
 type ListedDocumentRow = DocumentLifecycleRecord & {
   id: string;
+  list_hold_history?: { status: string }[];
   [key: string]: unknown;
 };
 
@@ -26,6 +29,14 @@ function isTemplateOriginColumnMissing(error: { code?: string; message?: string 
     error &&
     /source_template_id/i.test(error.message || '') &&
     (error.code === 'PGRST204' || /schema cache|does not exist|column/i.test(error.message || ''))
+  );
+}
+
+function isLegalHoldRelationUnavailable(error: { code?: string; message?: string } | null) {
+  return Boolean(
+    error &&
+    /document_legal_holds|list_hold_history/i.test(error.message || '') &&
+    ['PGRST200', 'PGRST201', 'PGRST204', '42P01', '42501', '42703'].includes(error.code || '')
   );
 }
 
@@ -60,9 +71,12 @@ export async function GET(request: NextRequest) {
     const dataStartedAt = performance.now();
     const { searchParams } = new URL(request.url);
     const tipo = searchParams.get('tipo') || 'todos';
+    let probeLegalHoldHistory = tipo === 'todos';
 
     const buildQuery = (columns: string) => {
-      let query = anonClient.from('documentos').select(columns).eq('owner_id', user.id);
+      const select = probeLegalHoldHistory ? `${columns},${LEGAL_HOLD_PROBE}` : columns;
+      let query = anonClient.from('documentos').select(select).eq('owner_id', user.id);
+      if (probeLegalHoldHistory) query = query.limit(1, { referencedTable: 'list_hold_history' });
 
       if (tipo === 'papelera') {
         return query.not('deleted_at', 'is', null).order('deleted_at', { ascending: false });
@@ -86,10 +100,19 @@ export async function GET(request: NextRequest) {
       return query.is('deleted_at', null).order('updated_at', { ascending: false });
     };
 
-    let result = await buildQuery(DOC_SELECT);
+    const listDocuments = async (columns: string) => {
+      const result = await buildQuery(columns);
+      if (probeLegalHoldHistory && isLegalHoldRelationUnavailable(result.error)) {
+        probeLegalHoldHistory = false;
+        return buildQuery(columns);
+      }
+      return result;
+    };
+    let result = await listDocuments(DOC_SELECT);
     if (result.error && /source_form_response_id/i.test(result.error.message || ''))
-      result = await buildQuery(WITHOUT_FORM_ORIGIN_SELECT);
-    if (isTemplateOriginColumnMissing(result.error)) result = await buildQuery(LEGACY_DOC_SELECT);
+      result = await listDocuments(WITHOUT_FORM_ORIGIN_SELECT);
+    if (isTemplateOriginColumnMissing(result.error))
+      result = await listDocuments(LEGACY_DOC_SELECT);
     const data = result.data as ListedDocumentRow[] | null;
     const error = result.error;
 
@@ -113,6 +136,13 @@ export async function GET(request: NextRequest) {
     }
 
     const documentIds = (data || []).map((document) => document.id);
+    // The embedded, RLS-scoped probe can prove that the result has no history.
+    // When any history is present, keep the existing batched lookup and counts.
+    const noLegalHoldHistory =
+      probeLegalHoldHistory &&
+      (data || []).every(
+        ({ list_hold_history }) => Array.isArray(list_hold_history) && !list_hold_history.length
+      );
     const formResponseIds = [
       ...new Set(
         (data || [])
@@ -121,7 +151,7 @@ export async function GET(request: NextRequest) {
       ),
     ];
     const [holdHistory, formSources] = await Promise.all([
-      documentIds.length
+      documentIds.length && !noLegalHoldHistory
         ? anonClient
             .from('document_legal_holds')
             .select('document_id,status')
@@ -166,6 +196,7 @@ export async function GET(request: NextRequest) {
     }
 
     let responseData = (data || []).map((document) => {
+      delete document.list_hold_history;
       const disposition = evaluateDocumentDisposition(document);
       const countdown = getTrashCountdown(document.restore_until);
       const legalHold = holdSummary.get(document.id);

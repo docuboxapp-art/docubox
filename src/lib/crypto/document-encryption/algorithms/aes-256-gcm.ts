@@ -39,7 +39,9 @@ export function encryptAes256Gcm(
       authTagLength: DOCUMENT_AUTH_TAG_BYTES,
     });
     cipher.setAAD(Buffer.from(aad), { plaintextLength: plaintext.byteLength });
-    const ciphertext = Buffer.concat([cipher.update(Buffer.from(plaintext)), cipher.final()]);
+    const chunk = cipher.update(Buffer.from(plaintext));
+    const tail = cipher.final();
+    const ciphertext = tail.length ? Buffer.concat([chunk, tail]) : chunk;
     return { ciphertext, nonce: Buffer.from(nonce), authTag: cipher.getAuthTag() };
   } catch (error) {
     throw new DocumentEncryptionError(
@@ -61,6 +63,7 @@ export function decryptAes256Gcm(input: {
   assertLength(input.dek, DOCUMENT_DEK_BYTES, 'DEK');
   assertLength(input.nonce, DOCUMENT_NONCE_BYTES, 'Nonce');
   assertLength(input.authTag, DOCUMENT_AUTH_TAG_BYTES, 'Auth tag');
+  let plaintext: Buffer<ArrayBuffer> | undefined;
   try {
     const decipher = createDecipheriv(
       'aes-256-gcm',
@@ -70,8 +73,17 @@ export function decryptAes256Gcm(input: {
     );
     decipher.setAAD(Buffer.from(input.aad), { plaintextLength: input.ciphertext.byteLength });
     decipher.setAuthTag(Buffer.from(input.authTag));
-    return Buffer.concat([decipher.update(Buffer.from(input.ciphertext)), decipher.final()]);
+    plaintext = decipher.update(Buffer.from(input.ciphertext));
+    // GCM normally returns an empty final chunk, but still authenticates the tag here.
+    const tail = decipher.final();
+    if (!tail.length) return plaintext;
+
+    const output = Buffer.concat([plaintext, tail]);
+    plaintext.fill(0);
+    tail.fill(0);
+    return output;
   } catch (error) {
+    plaintext?.fill(0);
     throw new DocumentEncryptionError(
       'DOCUMENT_DECRYPTION_AUTH_FAILURE',
       'La autenticacion criptografica del documento fallo.',

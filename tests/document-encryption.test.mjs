@@ -54,10 +54,29 @@ await build({
 });
 const {
   buildDocumentAad,
+  decryptAes256Gcm,
   DocumentEncryptionService,
   DocumentEncryptionError,
+  encryptAes256Gcm,
   GoogleCloudDocumentKeyProvider,
 } = createRequire(import.meta.url)(bundlePath);
+
+test('AES-GCM keeps the same bytes and rejects a different tag before returning plaintext', () => {
+  const dek = Buffer.alloc(32);
+  const nonce = Buffer.alloc(12);
+  const aad = Buffer.alloc(0);
+  const plaintext = Buffer.alloc(16);
+  const encrypted = encryptAes256Gcm(plaintext, dek, aad, nonce);
+  assert.equal(encrypted.ciphertext.toString('hex'), 'cea7403d4d606b6e074ec5d3baf39d18');
+  assert.equal(encrypted.authTag.toString('hex'), 'd0d1c8a799996bf0265b98b5d48ab919');
+  const input = { ...encrypted, dek, aad };
+  assert.deepEqual(decryptAes256Gcm(input), plaintext);
+  const authTag = Buffer.from(encrypted.authTag);
+  authTag[0] ^= 1;
+  assert.throws(() => decryptAes256Gcm({ ...input, authTag }), {
+    code: 'DOCUMENT_DECRYPTION_AUTH_FAILURE',
+  });
+});
 
 class MemoryKmsProvider {
   constructor(masterKey = randomBytes(32), keyVersion = 'memory-key/versions/1') {

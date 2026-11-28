@@ -774,14 +774,13 @@ function PdfCanvas({
     setRequiresAccessCode(false);
 
     try {
-      await ensurePdfJsLoaded();
+      const pdfJsReady = ensurePdfJsLoaded();
 
       if (!pdfDocRef.current || pdfDocRef.current._docuboxFileUrl !== fileUrl) {
-        const response = await fetch(fileUrl, {
-          headers: await apiAuthHeaders(),
-          credentials: 'same-origin',
-          cache: 'no-store',
-        });
+        const download = apiAuthHeaders().then((headers) =>
+          fetch(fileUrl, { headers, credentials: 'same-origin', cache: 'no-store' })
+        );
+        const [, response] = await Promise.all([pdfJsReady, download]);
         if (!response.ok) {
           const payload = await response.json().catch(() => null);
           const message = payload?.error || `No se pudo abrir el documento (${response.status}).`;
@@ -804,6 +803,8 @@ function PdfCanvas({
         pdfDoc._docuboxFileUrl = fileUrl;
         pdfDocRef.current = pdfDoc;
         onTotalPages(pdfDoc.numPages);
+      } else {
+        await pdfJsReady;
       }
 
       const pdfDoc = pdfDocRef.current;

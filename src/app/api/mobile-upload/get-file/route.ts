@@ -22,7 +22,7 @@ export async function GET(req: NextRequest) {
 
     const { data: session, error: sessionError } = await supabase
       .from('mobile_upload_sessions')
-      .select('*')
+      .select('file_data,file_name,file_type,file_size')
       .eq('token_hash', hashCapabilityToken(token))
       .eq('user_id', user.id)
       .eq('status', 'completed')
@@ -42,6 +42,19 @@ export async function GET(req: NextRequest) {
 
       if (downloadError || !fileData) {
         return NextResponse.json({ error: 'Error al descargar archivo' }, { status: 500 });
+      }
+
+      if (searchParams.get('format') === 'binary') {
+        return new NextResponse(fileData, {
+          headers: {
+            'Cache-Control': 'private, no-store',
+            'Content-Length': String(fileData.size),
+            'Content-Type': 'application/octet-stream',
+            'X-Content-Type-Options': 'nosniff',
+            'X-Docubox-File-Name': encodeURIComponent(session.file_name || 'documento'),
+            'X-Docubox-File-Type': encodeURIComponent(session.file_type || ''),
+          },
+        });
       }
 
       const arrayBuffer = await fileData.arrayBuffer();

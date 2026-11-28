@@ -127,11 +127,24 @@ function DropboxIcon({ size = 20 }: { size?: number }) {
 // --- QR Code helper -----------------------------------------------------------
 
 function QRCodeDisplay({ url }: { url: string }) {
-  const [qrSrc, setQrSrc] = useState<string | null>(null);
+  const [qr, setQr] = useState<{ url: string; src: string } | null>(null);
   useEffect(() => {
-    const encoded = encodeURIComponent(url);
-    setQrSrc(`https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encoded}`);
+    let active = true;
+    void import('qrcode')
+      .then(({ default: encoder }) =>
+        encoder.toDataURL(url, { width: 160, margin: 4, errorCorrectionLevel: 'M' })
+      )
+      .then((src) => {
+        if (active) setQr({ url, src });
+      })
+      .catch(() => {
+        if (active) setQr(null);
+      });
+    return () => {
+      active = false;
+    };
   }, [url]);
+  const qrSrc = qr?.url === url ? qr.src : null;
   if (!qrSrc) return <div className="w-[200px] h-[200px] bg-gray-100 rounded-lg animate-pulse" />;
   return (
     <img
@@ -209,14 +222,22 @@ function PhoneUploadTab({ onFileReceived }: { onFileReceived: (file: File) => vo
             supabase.auth
               .getSession()
               .then(({ data: { session } }) =>
-                fetch(`/api/mobile-upload/get-file?token=${sessionToken}`, {
+                fetch(`/api/mobile-upload/get-file?token=${sessionToken}&format=binary`, {
                   headers: session?.access_token
                     ? { Authorization: `Bearer ${session.access_token}` }
                     : {},
                 })
               )
-              .then((r) => r.json())
-              .then((data) => {
+              .then(async (response) => {
+                const fileName = response.headers.get('X-Docubox-File-Name');
+                if (response.ok && fileName) {
+                  const fileType = response.headers.get('X-Docubox-File-Type') ?? '';
+                  return new File([await response.blob()], decodeURIComponent(fileName), {
+                    type: decodeURIComponent(fileType),
+                  });
+                }
+
+                const data = await response.json();
                 if (data.fileData) {
                   const byteString = atob(data.fileData);
                   const ab = new ArrayBuffer(byteString.length);
@@ -225,13 +246,16 @@ function PhoneUploadTab({ onFileReceived }: { onFileReceived: (file: File) => vo
                   const blob = new Blob([ab], {
                     type: data.fileType || 'application/octet-stream',
                   });
-                  const file = new File([blob], data.fileName || 'documento', {
+                  return new File([blob], data.fileName || 'documento', {
                     type: data.fileType,
                   });
-                  setReceived(true);
-                  setSessionToken(null);
-                  onFileReceived(file);
                 }
+              })
+              .then((file) => {
+                if (!file) return;
+                setReceived(true);
+                setSessionToken(null);
+                onFileReceived(file);
               })
               .catch(() => setError('Error al recuperar el archivo del móvil.'));
           }

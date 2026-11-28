@@ -281,7 +281,19 @@ export async function GET(
       status = 206;
     }
 
-    const response = new NextResponse(responseBytes, { status });
+    // Full files have already passed the storage, hash and applicable PAdES checks.
+    // A Buffer body is copied by Response. Enqueue the verified full buffer instead,
+    // while keeping small range responses independent of the full allocation.
+    const body =
+      status === 206
+        ? responseBytes
+        : new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(responseBytes);
+              controller.close();
+            },
+          });
+    const response = new NextResponse(body, { status });
     response.headers.set('Content-Type', file.mimeType || 'application/octet-stream');
     response.headers.set('Content-Length', String(responseBytes.byteLength));
     response.headers.set('Accept-Ranges', 'bytes');
