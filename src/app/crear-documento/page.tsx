@@ -253,6 +253,7 @@ function CrearDocumentoPageInner() {
   const [showExitModal, setShowExitModal] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
   const [draftDbId, setDraftDbId] = useState<string | null>(null);
+  const pendingDraftDocumentId = useRef<string | null>(null);
   const stepEnviarRef = useRef<StepEnviarHandle>(null);
   const [enviarSending, setEnviarSending] = useState(false);
   const [deliveryMode, setDeliveryMode] = useState<'now' | 'scheduled'>('now');
@@ -608,7 +609,7 @@ function CrearDocumentoPageInner() {
         return false;
       }
 
-      const docId = draftDbId || generateDocumentoId();
+      const docId = draftDbId || (pendingDraftDocumentId.current ??= generateDocumentoId());
       const draftFileName =
         file?.name || `${templateSource?.nombre || 'Plantilla'}.docubox-template`;
       const draftFileSize = file?.size || new Blob([templateSource?.contenido_html || '']).size;

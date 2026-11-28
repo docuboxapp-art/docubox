@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { isSupportedTimeZone, toUtcIsoTimestamp } from '@/lib/datetime';
 import { createClient } from '@supabase/supabase-js';
@@ -7,6 +8,7 @@ import {
   type LegalHoldReasonCode,
 } from '@/lib/documents/legal-hold';
 import { requestFingerprint } from '@/lib/security/document-view-access';
+import { appendLegalHoldEvidenceSupplement } from '@/lib/evidence-v2/supplements';
 
 const supabaseAdmin = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -25,8 +27,8 @@ function isAdditionalMetadataColumnMissing(
   if (!error) return false;
   const message = error.message || '';
   return (
-    error.code === 'PGRST204' ||
-    (/additional_metadata/i.test(message) && /schema cache|does not exist/i.test(message))
+    /additional_metadata/i.test(message) &&
+    (error.code === 'PGRST204' || error.code === '42703' || /schema cache|does not exist/i.test(message))
   );
 }
 
@@ -40,15 +42,15 @@ function isTemplateOriginColumnMissing(
   );
 }
 
-async function isAdditionalMetadataColumnReady() {
-  const result = await supabaseAdmin.from('documentos').select('additional_metadata').limit(1);
-
-  if (result.error) {
-    if (isAdditionalMetadataColumnMissing(result.error)) return false;
-    throw result.error;
-  }
-
-  return true;
+function additionalMetadataMigrationResponse() {
+  return NextResponse.json(
+    {
+      error:
+        'Los metadatos adicionales requieren actualizar la base de datos antes de guardar el borrador.',
+      code: 'ADDITIONAL_METADATA_MIGRATION_REQUIRED',
+    },
+    { status: 503 }
+  );
 }
 
 // Reliable two-step workspace lookup: first get all workspace_ids for user,
@@ -98,7 +100,8 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'No autenticado' }, { status: 401 });
     }
 
-    const body = await req.json();
+    const requestBody = await req.text();
+    const body = JSON.parse(requestBody);
     const {
       documentoId,
       draftDbId,
@@ -242,17 +245,6 @@ export async function POST(req: NextRequest) {
       legalHoldAlreadyActive = Boolean(existing.data);
     }
 
-    if (normalizedAdditionalMetadata.length > 0 && !(await isAdditionalMetadataColumnReady())) {
-      return NextResponse.json(
-        {
-          error:
-            'Los metadatos adicionales requieren actualizar la base de datos antes de guardar el borrador.',
-          code: 'ADDITIONAL_METADATA_MIGRATION_REQUIRED',
-        },
-        { status: 503 }
-      );
-    }
-
     const payload: Record<string, unknown> = {
       owner_id: user.id,
       workspace_id: resolvedWorkspaceId,
@@ -297,24 +289,57 @@ export async function POST(req: NextRequest) {
     if (normalizedAdditionalMetadata.length > 0) {
       payload.additional_metadata = normalizedAdditionalMetadata;
     }
-    const persistDraft = () =>
-      draftDbId
-        ? supabaseAdmin
-            .from('documentos')
-            .update({ ...payload, updated_at: new Date().toISOString() })
-            .eq('id', draftDbId)
-            .eq('owner_id', user.id)
-            .select()
-            .single()
-        : supabaseAdmin
-            .from('documentos')
-            .insert({
-              ...payload,
-              documento_id: documentoId,
-              file_hash_sha256: fileHash || 'draft',
-            })
-            .select()
-            .single();
+    if (!draftDbId) {
+      const hasAccessCode =
+        codigoAccesoEnabled === true && typeof codigoAcceso === 'string' && codigoAcceso;
+      const fingerprint = hasAccessCode ? requestFingerprint(req) : null;
+      const saved = await supabaseAdmin.rpc('save_document_draft_atomic', {
+        p_document: { ...payload, documento_id: documentoId, file_hash_sha256: fileHash || 'draft' },
+        p_request_digest: draftRequestDigest(requestBody),
+        p_actor_email: user.email || null,
+        p_legal_hold: validLegalHoldReason && requestedLegalHold ? {
+          reason_code: validLegalHoldReason,
+          reason_label: LEGAL_HOLD_REASON_LABELS[validLegalHoldReason],
+          case_reference: legalHoldCaseReference || null,
+          notes: legalHoldNotes || null,
+          review_at: legalHoldReviewAt || null,
+          request_id: req.headers.get('x-request-id') || null,
+          ip_address: req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || null,
+          user_agent: req.headers.get('user-agent') || null,
+        } : null,
+        p_view_access: fingerprint ? {
+          code: codigoAcceso,
+          request_id: fingerprint.requestId,
+          ip_address: fingerprint.ip === 'unknown' ? null : fingerprint.ip,
+          user_agent: fingerprint.userAgent,
+        } : null,
+      });
+      if (normalizedAdditionalMetadata.length > 0 && isAdditionalMetadataColumnMissing(saved.error)) {
+        return additionalMetadataMigrationResponse();
+      }
+      if (saved.error) throw saved.error;
+      if (saved.data?.conflict === true) {
+        return NextResponse.json(
+          { error: 'El identificador ya está en uso para otro guardado.', code: 'DRAFT_SAVE_CONFLICT' },
+          { status: 409 }
+        );
+      }
+      if (!saved.data?.data?.id) throw new Error('No se pudo confirmar el guardado del borrador.');
+      if (saved.data.legal_hold_id) {
+        await appendLegalHoldEvidenceSupplement(
+          supabaseAdmin, saved.data.data.id, saved.data.legal_hold_id, 'LEGAL_HOLD_ACTIVATED'
+        ).catch((error) => console.error('[legal-hold] Evidence V2 supplement failed', error));
+      }
+      return NextResponse.json({ data: saved.data.data, success: true });
+    }
+
+    const persistDraft = () => supabaseAdmin
+      .from('documentos')
+      .update({ ...payload, updated_at: new Date().toISOString() })
+      .eq('id', draftDbId)
+      .eq('owner_id', user.id)
+      .select()
+      .single();
 
     let result: { data: unknown; error: any } = await persistDraft();
     if (isTemplateOriginColumnMissing(result.error)) {
@@ -323,6 +348,10 @@ export async function POST(req: NextRequest) {
     }
 
     const { data, error } = result;
+
+    if (normalizedAdditionalMetadata.length > 0 && isAdditionalMetadataColumnMissing(error)) {
+      return additionalMetadataMigrationResponse();
+    }
 
     if (error) {
       console.error('[DOCUBOX][borrador] Error saving borrador:', error);
@@ -368,4 +397,11 @@ export async function POST(req: NextRequest) {
     console.error('[DOCUBOX][borrador] Unexpected error saving borrador:', msg);
     return NextResponse.json({ error: msg }, { status: 500 });
   }
+}
+
+function draftRequestDigest(body: string) {
+  return createHmac('sha256', process.env.SUPABASE_SERVICE_ROLE_KEY!)
+    .update('document-draft-save-v1\0')
+    .update(body)
+    .digest('hex');
 }

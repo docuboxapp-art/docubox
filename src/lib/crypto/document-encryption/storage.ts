@@ -53,6 +53,7 @@ export async function recordDocumentEncryptionEvent(service: SupabaseClient, eve
 
 export async function encryptAndUploadDocumentObject(input: {
   service: SupabaseClient;
+  encryptionService?: ReturnType<typeof createDocumentEncryptionService>;
   plaintext: Uint8Array;
   tenantId: string;
   documentId: string;
@@ -65,7 +66,7 @@ export async function encryptAndUploadDocumentObject(input: {
   userId?: string | null;
   requestId?: string | null;
 }) {
-  const encryption = createDocumentEncryptionService();
+  const encryption = input.encryptionService ?? createDocumentEncryptionService();
   try {
     const existing = await input.service
       .from('document_encryption_metadata')

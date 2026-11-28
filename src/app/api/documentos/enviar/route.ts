@@ -16,6 +16,7 @@ import {
 } from '@/lib/documents/internal-source';
 import { getParticipantPortalUrl } from '@/lib/publicAppUrl';
 import {
+  createDocumentEncryptionService,
   documentEncryptionPolicy,
   encryptAndUploadDocumentObject,
   readDocumentStorageObject,
@@ -810,6 +811,15 @@ export async function POST(req: NextRequest) {
       documentRecord.organization_governance_applied_at = governance.snapshot.applied_at;
     }
 
+    const encryptionPolicy = documentEncryptionPolicy();
+    if (encryptionPolicy.enabled && !resolvedWorkspaceId) {
+      return NextResponse.json(
+        { error: 'El cifrado documental requiere un espacio de trabajo valido.' },
+        { status: 503 }
+      );
+    }
+    const encryptionService = encryptionPolicy.enabled ? createDocumentEncryptionService() : null;
+
     let upsertResult = await supabaseAdmin
       .from('documentos')
       .upsert(documentRecord, { onConflict: 'documento_id' });
@@ -890,23 +900,16 @@ export async function POST(req: NextRequest) {
     const documentMetadataSnapshotHash = hasDocumentScopedAdditionalMetadata
       ? createHash('sha256').update(JSON.stringify(documentMetadataSnapshot)).digest('hex')
       : null;
-    const encryptionPolicy = documentEncryptionPolicy();
     const requestId = req.headers.get('x-request-id') || randomUUID();
     let targetVersionId: string | null = null;
     let encryptedVersionCreated = false;
 
     if (encryptionPolicy.enabled) {
-      if (!resolvedWorkspaceId) {
-        return NextResponse.json(
-          { error: 'El cifrado documental requiere un espacio de trabajo valido.' },
-          { status: 503 }
-        );
-      }
       const requestedVersionId = randomUUID();
       const plannedStoragePath = `tenants/${resolvedWorkspaceId}/documents/${dbDocumentId}/versions/${requestedVersionId}/payload.enc`;
       const versionResult = await initializeCollaborationDocumentVersion({
         service: supabaseAdmin,
-        workspaceId: resolvedWorkspaceId,
+        workspaceId: resolvedWorkspaceId!,
         documentId: dbDocumentId,
         actorUserId: user.id,
         sha256: effectiveFileHash,
@@ -934,7 +937,7 @@ export async function POST(req: NextRequest) {
     // Upload file to storage using service role (bypasses storage RLS)
     let uploadedStoragePath: string | null = null;
     let uploadedFileUrl: string | null = null;
-    if (encryptionPolicy.enabled && targetVersionId) {
+    if (encryptionService && targetVersionId) {
       const storagePath = `tenants/${resolvedWorkspaceId}/documents/${dbDocumentId}/versions/${targetVersionId}/payload.enc`;
       let plaintext: Buffer;
       if (resolvedInternalSource) {
@@ -953,6 +956,7 @@ export async function POST(req: NextRequest) {
       try {
         const encrypted = await encryptAndUploadDocumentObject({
           service: supabaseAdmin,
+          encryptionService,
           plaintext,
           tenantId: resolvedWorkspaceId!,
           documentId: dbDocumentId,
