@@ -10,6 +10,10 @@ const adjustmentSource = await readFile(
   new URL('../src/app/crear-documento/components/StepAjustes.tsx', import.meta.url),
   'utf8'
 );
+const signingSource = await readFile(
+  new URL('../src/app/firmar-documento/[id]/page.tsx', import.meta.url),
+  'utf8'
+);
 
 test('the document viewer accepts a direct page number only for longer documents', () => {
   assert.match(source, /const canJumpToPage = totalPages > 5;/);
@@ -23,11 +27,34 @@ test('fullscreen pagination stays outside the scrollable document canvas', () =>
   assert.match(source, /modal \? 'relative z-20'/);
   assert.match(
     source,
-    /className="flex min-h-0 flex-1 items-start justify-center overflow-auto p-6"/
+    /className="document-preview-scroll flex min-h-0 flex-1 items-start justify-center overflow-auto p-6"/
   );
   assert.match(
     source,
     /className="flex h-16 flex-shrink-0 items-center justify-center border-t border-slate-200 bg-white px-4">\s*\{renderPaginationBar\(true\)\}/
+  );
+});
+
+test('the viewer offers a reset to 100 percent only while zoom differs from 100', () => {
+  assert.match(
+    source,
+    /\{zoom !== 100 && \(\s*<button\s+type="button"\s+onClick=\{\(\) => setZoom\(100\)\}/
+  );
+  assert.match(source, /aria-label="Restablecer zoom al 100 %"/);
+});
+
+test('the signing preview offers a reset after changing zoom in either viewport', () => {
+  assert.match(
+    signingSource,
+    /\{zoomChanged && zoom !== 100 && \(\s*<button\s+type="button"\s+onClick=\{\(\) => setZoom\(100\)\}/
+  );
+  assert.match(
+    signingSource,
+    /\{docModalZoomChanged && docModalZoom !== 100 && \(\s*<button\s+type="button"\s+onClick=\{\(\) => setDocModalZoom\(100\)\}/
+  );
+  assert.match(
+    signingSource,
+    /if \(data\.source_form_response_id\) \{\s*setZoom\(120\);\s*setZoomChanged\(false\);\s*setDocModalZoom\(120\);\s*setDocModalZoomChanged\(false\);/
   );
 });
 
@@ -48,9 +75,10 @@ test('viewer loading is keyed by stable user identity instead of auth object ref
   assert.doesNotMatch(source, /\}, \[docId, user, authLoading, loadAdditionalMetadata\]\);/);
 });
 
-test('viewer section rail contains long tab labels without invading the detail panel', () => {
+test('viewer section rail contains long tab labels without invading the detail panel', async () => {
   assert.match(source, /w-\[72px\] min-w-\[72px\]/);
-  assert.match(source, /w-full max-w-\[56px\]/);
+  const styles = await readFile(new URL('../src/styles/tailwind.css', import.meta.url), 'utf8');
+  assert.match(styles, /\.document-viewer-tabs > button \{[^}]*max-width: 56px;/);
   assert.match(source, /document-viewer-tab-label block w-full truncate/);
   assert.match(source, /right-\[72px\]/);
   assert.match(source, /max-w-\[calc\(100%-72px\)\]/);

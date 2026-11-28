@@ -15,7 +15,19 @@ DECLARE
   saved public.documentos%ROWTYPE;
   receipt public.document_draft_save_receipts%ROWTYPE;
   hold_id uuid;
+  legacy_request_role text;
+  jwt_request_role text;
 BEGIN
+  IF p_legal_hold IS NOT NULL THEN
+    legacy_request_role := NULLIF(current_setting('request.jwt.claim.role', true), '');
+    jwt_request_role := NULLIF(current_setting('request.jwt.claims', true), '')::jsonb->>'role';
+    IF current_user <> 'service_role'
+       OR COALESCE(jwt_request_role, legacy_request_role) IS DISTINCT FROM 'service_role'
+       OR COALESCE(legacy_request_role, 'service_role') <> 'service_role' THEN
+      RAISE EXCEPTION 'LEGAL_HOLD_SERVICE_ROLE_REQUIRED' USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
   draft := jsonb_populate_record(NULL::public.documentos, p_document);
 
   INSERT INTO public.documentos (
@@ -64,6 +76,11 @@ BEGIN
   END IF;
 
   IF p_legal_hold IS NOT NULL THEN
+    -- The existing Legal Hold routine reads the legacy setting. Carry the verified
+    -- PostgREST service role into that setting only for this call.
+    IF legacy_request_role IS NULL THEN
+      PERFORM set_config('request.jwt.claim.role', jwt_request_role, true);
+    END IF;
     SELECT h.id INTO hold_id
     FROM public.activate_document_legal_hold(
       p_document_id => saved.id,
@@ -78,6 +95,9 @@ BEGIN
       p_ip_address => (p_legal_hold->>'ip_address')::inet,
       p_user_agent => p_legal_hold->>'user_agent'
     ) AS h;
+    IF legacy_request_role IS NULL THEN
+      PERFORM set_config('request.jwt.claim.role', '', true);
+    END IF;
   END IF;
 
   IF p_view_access IS NOT NULL THEN

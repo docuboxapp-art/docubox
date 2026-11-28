@@ -51,7 +51,6 @@ import { useTheme } from '@/contexts/ThemeContext';
 import { toast } from 'sonner';
 import AppLogo from '@/components/ui/AppLogo';
 import ContextHelpLink from '@/components/help/ContextHelpLink';
-import { fitPreviewZoom } from '@/lib/documents/preview-zoom';
 import { FittedSignatureStamp, SignatureStampDisplay, type StampDisplayProps } from '@/components/signatures/SignatureStampDisplay';
 import { getPublicAppUrl } from '@/lib/publicAppUrl';
 import { getSignatureVerificationUrl } from '@/lib/signatures/verification-link';
@@ -3884,16 +3883,27 @@ export default function FirmarDocumentoPage() {
   const [currentPage, setCurrentPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [zoom, setZoom] = useState(100);
+  const [zoomChanged, setZoomChanged] = useState(false);
   const [showPdf, setShowPdf] = useState(true);
   const [mobileSigningView, setMobileSigningView] = useState<'process' | 'document'>('process');
-  const signingModalViewportRef = useRef<HTMLDivElement>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const { isDark } = useTheme();
   const [showDocModal, setShowDocModal] = useState(false);
   const [docModalPage, setDocModalPage] = useState(1);
   const [docModalZoom, setDocModalZoom] = useState(100);
+  const [docModalZoomChanged, setDocModalZoomChanged] = useState(false);
   const [pageInputValue, setPageInputValue] = useState('1');
   const [docModalPageInputValue, setDocModalPageInputValue] = useState('1');
+
+  const changeZoom = (step: number) => {
+    setZoomChanged(true);
+    setZoom((current) => Math.min(200, Math.max(25, current + step)));
+  };
+
+  const changeDocModalZoom = (step: number) => {
+    setDocModalZoomChanged(true);
+    setDocModalZoom((current) => Math.min(200, Math.max(25, current + step)));
+  };
 
   useEffect(() => {
     setPageInputValue(String(currentPage));
@@ -5377,7 +5387,9 @@ export default function FirmarDocumentoPage() {
       setDocument(loadedDocument);
       if (data.source_form_response_id) {
         setZoom(120);
+        setZoomChanged(false);
         setDocModalZoom(120);
+        setDocModalZoomChanged(false);
       }
       const { data: sessionData } = await createClient().auth.getSession();
       const authorizationHeaders: Record<string, string> = sessionData.session?.access_token
@@ -7295,7 +7307,7 @@ export default function FirmarDocumentoPage() {
                 <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-20 pointer-events-auto">
                   <div className="flex items-center gap-1 bg-white/90 backdrop-blur-sm border border-border rounded-full px-3 py-1.5 shadow-md">
                     <button
-                      onClick={() => setZoom((z) => Math.max(25, z - 10))}
+                      onClick={() => changeZoom(-10)}
                       disabled={zoom <= 25}
                       className="w-7 h-7 flex items-center justify-center rounded-full text-slate-500 hover:bg-slate-100 transition-colors disabled:opacity-40"
                     >
@@ -7318,7 +7330,7 @@ export default function FirmarDocumentoPage() {
                       {zoom}%
                     </span>
                     <button
-                      onClick={() => setZoom((z) => Math.min(200, z + 10))}
+                      onClick={() => changeZoom(10)}
                       disabled={zoom >= 200}
                       className="w-7 h-7 flex items-center justify-center rounded-full text-slate-500 hover:bg-slate-100 transition-colors disabled:opacity-40"
                     >
@@ -8700,10 +8712,20 @@ export default function FirmarDocumentoPage() {
             </span>
             <div className="flex items-center gap-2">
               {/* Zoom controls */}
-              <button type="button" onClick={() => setDocModalZoom(fitPreviewZoom(signingModalViewportRef.current, docModalZoom))} className="rounded-lg border border-border bg-white px-3 py-2 text-xs text-primary" aria-label="Ajustar documento ampliado al ancho">Ajustar</button>
+              {docModalZoomChanged && docModalZoom !== 100 && (
+                <button
+                  type="button"
+                  onClick={() => setDocModalZoom(100)}
+                  className="rounded-lg border border-border bg-white px-3 py-2 text-xs text-primary"
+                  aria-label="Restablecer zoom al 100 %"
+                  title="Restablecer zoom al 100 %"
+                >
+                  Ajustar
+                </button>
+              )}
               <div className="flex items-center gap-1 bg-white border border-border rounded-full px-3 py-1.5 shadow-sm">
                 <button
-                  onClick={() => setDocModalZoom((z) => Math.max(25, z - 10))}
+                  onClick={() => changeDocModalZoom(-10)}
                   disabled={docModalZoom <= 25}
                   className="w-6 h-6 flex items-center justify-center rounded-full text-slate-500 hover:bg-slate-100 transition-colors disabled:opacity-40"
                   title="Reducir zoom"
@@ -8727,7 +8749,7 @@ export default function FirmarDocumentoPage() {
                   {docModalZoom}%
                 </span>
                 <button
-                  onClick={() => setDocModalZoom((z) => Math.min(200, z + 10))}
+                  onClick={() => changeDocModalZoom(10)}
                   disabled={docModalZoom >= 200}
                   className="w-6 h-6 flex items-center justify-center rounded-full text-slate-500 hover:bg-slate-100 transition-colors disabled:opacity-40"
                   title="Aumentar zoom"
@@ -8843,7 +8865,7 @@ export default function FirmarDocumentoPage() {
             </div>
           </div>
           {/* Modal body */}
-          <div ref={signingModalViewportRef} className="document-preview-scroll flex-1 overflow-auto" style={{ paddingTop: '0px' }}>
+          <div className="document-preview-scroll flex-1 overflow-auto" style={{ paddingTop: '0px' }}>
             <div className="flex items-start justify-center min-h-full min-w-full p-8 pt-16">
               {templateDocument ? (
                 <TemplateDocumentPreview
@@ -9013,6 +9035,7 @@ export default function FirmarDocumentoPage() {
                     onClick={() => {
                       setDocModalPage(currentPage);
                       setDocModalZoom(zoom);
+                      setDocModalZoomChanged(zoomChanged);
                       setShowDocModal(true);
                     }}
                     aria-label={isFormResponseDocument ? 'Ampliar vista previa del PDF del formulario' : 'Ver documento completo'}
@@ -9026,9 +9049,19 @@ export default function FirmarDocumentoPage() {
                 {/* Overlay: Zoom + Pagination bar — bottom-center */}
                 <div className="signing-pdf-pagination absolute bottom-6 left-1/2 -translate-x-1/2 z-20 pointer-events-auto">
                   <div className="flex items-center gap-1 bg-white/90 backdrop-blur-sm border border-border rounded-full px-3 py-1.5 shadow-md">
-                    <button type="button" onClick={() => setZoom(fitPreviewZoom(dropZoneRef.current, zoom))} className="rounded-md px-2 py-1 text-xs text-primary" aria-label="Ajustar documento al ancho">Ajustar</button>
+                    {zoomChanged && zoom !== 100 && (
+                      <button
+                        type="button"
+                        onClick={() => setZoom(100)}
+                        className="rounded-md px-2 py-1 text-xs text-primary"
+                        aria-label="Restablecer zoom al 100 %"
+                        title="Restablecer zoom al 100 %"
+                      >
+                        Ajustar
+                      </button>
+                    )}
                     <button
-                      onClick={() => setZoom((z) => Math.max(25, z - 10))}
+                      onClick={() => changeZoom(-10)}
                       disabled={zoom <= 25}
                       className="w-7 h-7 flex items-center justify-center rounded-full text-slate-500 hover:bg-slate-100 transition-colors disabled:opacity-40"
                       title="Reducir zoom"
@@ -9052,7 +9085,7 @@ export default function FirmarDocumentoPage() {
                       {zoom}%
                     </span>
                     <button
-                      onClick={() => setZoom((z) => Math.min(200, z + 10))}
+                      onClick={() => changeZoom(10)}
                       disabled={zoom >= 200}
                       className="w-7 h-7 flex items-center justify-center rounded-full text-slate-500 hover:bg-slate-100 transition-colors disabled:opacity-40"
                       title="Aumentar zoom"

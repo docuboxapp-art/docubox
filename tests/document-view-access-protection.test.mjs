@@ -72,6 +72,6 @@ test('signing preview authenticates PDF delivery and can recover from a view-acc
   assert.match(pdfCanvas, /minWidth: 612 \* zoom \/ 100/);
   assert.match(
     pdfCanvas,
-    /<canvas ref=\{canvasRef\} style=\{\{ display: error \? 'none' : 'block' \}\} \/>/,
+    /<canvas\s+ref=\{canvasRef\}\s+data-preview-ready=\{!rendering && !error\}\s+style=\{\{ display: error \? 'none' : 'block' \}\}\s*\/>/,
   );
 });

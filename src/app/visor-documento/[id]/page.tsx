@@ -66,7 +66,6 @@ import { createClient } from '@/lib/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import AppLayout from '@/components/AppLayout';
 import ContextHelpLink from '@/components/help/ContextHelpLink';
-import { fitPreviewZoom } from '@/lib/documents/preview-zoom';
 import { documentFieldType } from '@/lib/documents/field-type';
 import { canEditDocumentInProgress, isCompletedDocument } from '@/lib/documents/workspace-actions';
 import { DocumentViewerActionContext } from '@/components/documents/DocumentViewerActionContext';
@@ -1108,8 +1107,6 @@ export default function VisorDocumentoPage() {
   const [loading, setLoading] = useState(true);
   const [docError, setDocError] = useState<string | null>(null);
   const [zoom, setZoom] = useState(100);
-  const previewViewportRef = useRef<HTMLDivElement>(null);
-  const modalPreviewViewportRef = useRef<HTMLDivElement>(null);
   const [mobilePanelOpen, setMobilePanelOpen] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
@@ -6116,7 +6113,17 @@ export default function VisorDocumentoPage() {
         className={`viewer-pagination ${modal ? 'relative z-20' : 'absolute bottom-4 left-1/2 -translate-x-1/2 z-20 pointer-events-auto'}`}
       >
         <div className="flex items-center gap-1 rounded-full border border-border bg-white/90 px-3 py-1.5 shadow-md backdrop-blur-sm select-none">
-          <button type="button" onClick={() => setZoom(fitPreviewZoom(modal ? modalPreviewViewportRef.current : previewViewportRef.current, zoom, ZOOM_MIN, ZOOM_MAX))} className="rounded-md px-2 py-1 text-xs font-medium text-primary" aria-label="Ajustar documento al ancho">Ajustar</button>
+          {zoom !== 100 && (
+            <button
+              type="button"
+              onClick={() => setZoom(100)}
+              className="rounded-md px-2 py-1 text-xs font-medium text-primary"
+              aria-label="Restablecer zoom al 100 %"
+              title="Restablecer zoom al 100 %"
+            >
+              Ajustar
+            </button>
+          )}
           <button
             onClick={handleZoomOut}
             disabled={zoom <= ZOOM_MIN}
@@ -6455,7 +6462,6 @@ export default function VisorDocumentoPage() {
             </div>
 
             <div
-              ref={previewViewportRef}
               className="document-preview-scroll viewer-preview-scroll flex-1 overflow-auto"
               style={{ paddingTop: '56px', paddingBottom: '72px' }}
             >
@@ -10400,7 +10406,7 @@ export default function VisorDocumentoPage() {
                 Cerrar
               </button>
             </div>
-            <div ref={modalPreviewViewportRef} className="document-preview-scroll flex min-h-0 flex-1 items-start justify-center overflow-auto p-6">
+            <div className="document-preview-scroll flex min-h-0 flex-1 items-start justify-center overflow-auto p-6">
               {templateDocument && document.estado !== 'completado' ? (
                 <TemplateDocumentPreview
                   template={templateDocument}
