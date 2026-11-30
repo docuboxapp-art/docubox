@@ -17,10 +17,21 @@ const WITHOUT_FORM_ORIGIN_SELECT = DOC_SELECT.replace(', source_form_response_id
 const LEGACY_DOC_SELECT = WITHOUT_FORM_ORIGIN_SELECT.replace(', source_template_id', '');
 const LEGAL_HOLD_PROBE =
   'list_hold_history:document_legal_holds!document_legal_holds_document_id_fkey(status)';
+const FORM_TEMPLATE_DESCRIPTION_SELECT =
+  'description,header_description:settings->appearance->headerDescription';
+// Keep the parent document when RLS hides the linked form response.
+const FORM_SOURCE_SELECT =
+  `list_form_source:form_responses!documentos_source_form_response_id_fkey(form_templates!form_responses_template_id_fkey(${FORM_TEMPLATE_DESCRIPTION_SELECT}))`;
+
+type FormTemplateDescription = {
+  description: string | null;
+  header_description: unknown;
+};
 
 type ListedDocumentRow = DocumentLifecycleRecord & {
   id: string;
   list_hold_history?: { status: string }[];
+  list_form_source?: { form_templates: FormTemplateDescription | null } | null;
   [key: string]: unknown;
 };
 
@@ -32,12 +43,20 @@ function isTemplateOriginColumnMissing(error: { code?: string; message?: string 
   );
 }
 
-function isLegalHoldRelationUnavailable(error: { code?: string; message?: string } | null) {
+function isListRelationUnavailable(
+  error: { code?: string; message?: string } | null,
+  relation: RegExp
+) {
   return Boolean(
     error &&
-    /document_legal_holds|list_hold_history/i.test(error.message || '') &&
+    relation.test(error.message || '') &&
     ['PGRST200', 'PGRST201', 'PGRST204', '42P01', '42501', '42703'].includes(error.code || '')
   );
+}
+
+function getFormDescription(template: FormTemplateDescription | null): string | null {
+  const header = template?.header_description;
+  return template?.description?.trim() || (typeof header === 'string' && header.trim()) || null;
 }
 
 export async function GET(request: NextRequest) {
@@ -72,10 +91,13 @@ export async function GET(request: NextRequest) {
     const { searchParams } = new URL(request.url);
     const tipo = searchParams.get('tipo') || 'todos';
     let probeLegalHoldHistory = tipo === 'todos';
+    let embedFormSource = tipo === 'todos';
 
     const buildQuery = (columns: string) => {
-      const select = probeLegalHoldHistory ? `${columns},${LEGAL_HOLD_PROBE}` : columns;
-      let query = anonClient.from('documentos').select(select).eq('owner_id', user.id);
+      const select = [columns];
+      if (probeLegalHoldHistory) select.push(LEGAL_HOLD_PROBE);
+      if (embedFormSource) select.push(FORM_SOURCE_SELECT);
+      let query = anonClient.from('documentos').select(select.join(',')).eq('owner_id', user.id);
       if (probeLegalHoldHistory) query = query.limit(1, { referencedTable: 'list_hold_history' });
 
       if (tipo === 'papelera') {
@@ -101,18 +123,35 @@ export async function GET(request: NextRequest) {
     };
 
     const listDocuments = async (columns: string) => {
-      const result = await buildQuery(columns);
-      if (probeLegalHoldHistory && isLegalHoldRelationUnavailable(result.error)) {
-        probeLegalHoldHistory = false;
-        return buildQuery(columns);
+      for (;;) {
+        const result = await buildQuery(columns);
+        if (
+          probeLegalHoldHistory &&
+          isListRelationUnavailable(result.error, /document_legal_holds|list_hold_history/i)
+        ) {
+          probeLegalHoldHistory = false;
+        } else if (
+          embedFormSource &&
+          isListRelationUnavailable(
+            result.error,
+            /list_form_source|form_responses|form_templates|header_description/i
+          )
+        ) {
+          embedFormSource = false;
+        } else {
+          return result;
+        }
       }
-      return result;
     };
     let result = await listDocuments(DOC_SELECT);
-    if (result.error && /source_form_response_id/i.test(result.error.message || ''))
+    if (result.error && /source_form_response_id/i.test(result.error.message || '')) {
+      embedFormSource = false;
       result = await listDocuments(WITHOUT_FORM_ORIGIN_SELECT);
-    if (isTemplateOriginColumnMissing(result.error))
+    }
+    if (isTemplateOriginColumnMissing(result.error)) {
+      embedFormSource = false;
       result = await listDocuments(LEGACY_DOC_SELECT);
+    }
     const data = result.data as ListedDocumentRow[] | null;
     const error = result.error;
 
@@ -143,13 +182,15 @@ export async function GET(request: NextRequest) {
       (data || []).every(
         ({ list_hold_history }) => Array.isArray(list_hold_history) && !list_hold_history.length
       );
-    const formResponseIds = [
-      ...new Set(
-        (data || [])
-          .map((document) => document.source_form_response_id)
-          .filter((id): id is string => typeof id === 'string' && id.length > 0)
-      ),
-    ];
+    const formResponseIds = embedFormSource
+      ? []
+      : [
+          ...new Set(
+            (data || [])
+              .map((document) => document.source_form_response_id)
+              .filter((id): id is string => typeof id === 'string' && id.length > 0)
+          ),
+        ];
     const [holdHistory, formSources] = await Promise.all([
       documentIds.length && !noLegalHoldHistory
         ? anonClient
@@ -160,7 +201,7 @@ export async function GET(request: NextRequest) {
       formResponseIds.length
         ? anonClient
             .from('form_responses')
-            .select('id,form_templates(description,settings)')
+            .select(`id,form_templates(${FORM_TEMPLATE_DESCRIPTION_SELECT})`)
             .in('id', formResponseIds)
         : Promise.resolve({ data: [], error: null }),
     ]);
@@ -176,15 +217,9 @@ export async function GET(request: NextRequest) {
     const transformationStartedAt = performance.now();
     const formDescriptions = new Map<string, string | null>();
     for (const source of formSources.data || []) {
-      const template = source.form_templates as {
-        description?: string | null;
-        settings?: { appearance?: { headerDescription?: string | null } } | null;
-      } | null;
       formDescriptions.set(
         source.id,
-        template?.description?.trim() ||
-          template?.settings?.appearance?.headerDescription?.trim() ||
-          null
+        getFormDescription(source.form_templates as unknown as FormTemplateDescription | null)
       );
     }
     const holdSummary = new Map<string, { history: boolean; active: number }>();
@@ -196,18 +231,22 @@ export async function GET(request: NextRequest) {
     }
 
     let responseData = (data || []).map((document) => {
+      const formSource = document.list_form_source;
       delete document.list_hold_history;
+      delete document.list_form_source;
       const disposition = evaluateDocumentDisposition(document);
       const countdown = getTrashCountdown(document.restore_until);
       const legalHold = holdSummary.get(document.id);
       const formResponseId = document.source_form_response_id;
-      const description = formResponseId
-        ? formDescriptions.has(String(formResponseId))
-          ? formDescriptions.get(String(formResponseId))
-          : document.descripcion === 'Respuesta de formulario'
-            ? null
-            : document.descripcion
-        : document.descripcion;
+      const description = formSource
+        ? getFormDescription(formSource.form_templates)
+        : formResponseId
+          ? formDescriptions.has(String(formResponseId))
+            ? formDescriptions.get(String(formResponseId))
+            : document.descripcion === 'Respuesta de formulario'
+              ? null
+              : document.descripcion
+          : document.descripcion;
       return {
         ...document,
         descripcion: description,
