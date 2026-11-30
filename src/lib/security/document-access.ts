@@ -101,28 +101,31 @@ export async function requireDocumentAccess(
   }
 
   const isOwner = document.owner_id === user.id;
-  let isWorkspaceManager = false;
   const currentCustodianWorkspaceId =
     document.current_custodian_workspace_id || document.workspace_id || null;
   const historicalOwnerStillCustodian =
     isOwner && currentCustodianWorkspaceId === document.workspace_id;
-  if (currentCustodianWorkspaceId) {
-    const { data: membership } = await service
-      .from('workspace_members')
-      .select('role,status,access_expires_at')
-      .eq('workspace_id', currentCustodianWorkspaceId)
-      .eq('user_id', user.id)
-      .eq('status', 'active')
-      .in('role', ['owner', 'admin'])
-      .maybeSingle();
-    const membershipExpiresAt = membership?.access_expires_at
-      ? new Date(membership.access_expires_at).getTime()
-      : null;
-    isWorkspaceManager =
-      Boolean(membership) && (membershipExpiresAt === null || membershipExpiresAt > Date.now());
-  }
+  const workspaceManager = currentCustodianWorkspaceId
+    ? service
+        .from('workspace_members')
+        .select('role,status,access_expires_at')
+        .eq('workspace_id', currentCustodianWorkspaceId)
+        .eq('user_id', user.id)
+        .eq('status', 'active')
+        .in('role', ['owner', 'admin'])
+        .maybeSingle()
+        .then(({ data: membership }) => {
+          const membershipExpiresAt = membership?.access_expires_at
+            ? new Date(membership.access_expires_at).getTime()
+            : null;
+          return (
+            Boolean(membership) && (membershipExpiresAt === null || membershipExpiresAt > Date.now())
+          );
+        })
+    : false;
 
   if (options.ownerOrAdminOnly) {
+    const isWorkspaceManager = await workspaceManager;
     if (!historicalOwnerStillCustodian && !isWorkspaceManager) {
       throw new DocumentAccessError(
         'DOCUMENT_ACCESS_DENIED',
@@ -144,15 +147,6 @@ export async function requireDocumentAccess(
   }
 
   const normalizedEmail = user.email.trim().toLowerCase();
-  const permissionResult = await service
-    .from('document_access_permissions')
-    .select('id,access_level,can_invite,created_by')
-    .eq('document_id', documentId)
-    .or(`grantee_user_id.eq.${user.id},grantee_email.eq.${normalizedEmail}`)
-    .limit(1)
-    .maybeSingle();
-  if (permissionResult.error) throw permissionResult.error;
-  const explicitPermission = permissionResult.data;
   const canEdit = false;
   const participantEntry = Array.isArray(document.participantes)
     ? (document.participantes.find(
@@ -170,25 +164,35 @@ export async function requireDocumentAccess(
   const participantAccessRevoked = Boolean(
     participantEntry && participantEntry.current_access === false
   );
-  let delegatedParticipantReferenceId: string | null = null;
-  if (!listedParticipant && document.workspace_id) {
-    const delegated = await service
-      .from('document_participant_delegations')
-      .select('original_participant_reference_id')
+  // These reads use the same verified identity and document independently.
+  const [isWorkspaceManager, permissionResult, delegated] = await Promise.all([
+    workspaceManager,
+    service
+      .from('document_access_permissions')
+      .select('id,access_level,can_invite,created_by')
       .eq('document_id', documentId)
-      .eq('workspace_id', document.workspace_id)
-      .eq('delegate_user_id', user.id)
-      .eq('status', 'active')
+      .or(`grantee_user_id.eq.${user.id},grantee_email.eq.${normalizedEmail}`)
       .limit(1)
-      .maybeSingle();
-    if (
-      delegated.error &&
-      !['42P01', 'PGRST205'].includes(String((delegated.error as { code?: string }).code || ''))
-    ) {
-      throw delegated.error;
-    }
-    delegatedParticipantReferenceId = delegated.data?.original_participant_reference_id || null;
+      .maybeSingle(),
+    !listedParticipant && document.workspace_id
+      ? service
+          .from('document_participant_delegations')
+          .select('original_participant_reference_id')
+          .eq('document_id', documentId)
+          .eq('workspace_id', document.workspace_id)
+          .eq('delegate_user_id', user.id)
+          .eq('status', 'active')
+          .limit(1)
+          .maybeSingle()
+      : null,
+  ]);
+  if (permissionResult.error) throw permissionResult.error;
+  const explicitPermission = permissionResult.data;
+  if (delegated?.error && !['42P01', 'PGRST205'].includes(delegated.error.code || '')) {
+    throw delegated.error;
   }
+  const delegatedParticipantReferenceId: string | null =
+    delegated?.data?.original_participant_reference_id || null;
   let hasParticipation = false;
   if (!isOwner && !isWorkspaceManager && !listedParticipant && !participantAccessRevoked) {
     const { data: participationById } = await service
