@@ -2,6 +2,7 @@ import type { User } from '@supabase/supabase-js';
 import type { NextRequest } from 'next/server';
 import { createAnonClient, createServiceClient } from '@/lib/supabase/server';
 import { canAccessParticipantDocument } from '@/lib/documents/participant-visibility';
+import { verifyDocumentBearer } from '@/lib/documents/bootstrap-auth.server';
 import { authSessionId } from '@/lib/security/document-view-access';
 import { isDefinitivelyInvalidAuthToken } from '@/lib/supabase/auth-verification';
 import {
@@ -39,7 +40,7 @@ export async function requireDocumentIdentity(request: NextRequest) {
   let user: User | null = null;
   let authError: unknown = null;
   try {
-    const result = await createAnonClient().auth.getUser(token);
+    const result = await verifyDocumentBearer(token, () => createAnonClient().auth.getUser(token));
     user = result.data.user;
     authError = result.error;
   } catch (error) {

@@ -1404,14 +1404,9 @@ export default function VisorDocumentoPage() {
         ? 'Procesando'
         : 'Pendiente';
 
-  const refreshLegalHoldSummary = useCallback(async () => {
-    if (!docId || !user) return;
+  const applyLegalHoldSummary = useCallback(async (response: Response | null) => {
     try {
-      const response = await fetch(`/api/documentos/${docId}/legal-hold`, {
-        headers: await apiAuthHeaders(),
-        cache: 'no-store',
-      });
-      if (!response.ok) throw new Error('LEGAL_HOLD_SUMMARY_FAILED');
+      if (!response?.ok) throw new Error('LEGAL_HOLD_SUMMARY_FAILED');
       const payload = await response.json();
       setLegalHoldSummary({
         loaded: true,
@@ -1422,15 +1417,12 @@ export default function VisorDocumentoPage() {
     } catch {
       setLegalHoldSummary((current) => ({ ...current, loaded: true }));
     }
-  }, [docId, user]);
+  }, []);
 
-  const refreshAccessSummary = useCallback(async () => {
-    if (!docId || !user) return;
+  const accessTabRequested = searchParams.get('tab') === 'access';
+  const applyAccessSummary = useCallback(async (response: Response | null) => {
     try {
-      const response = await fetch(`/api/documentos/${docId}/view-access`, {
-        headers: await apiAuthHeaders(),
-        cache: 'no-store',
-      });
+      if (!response) throw new Error('VIEW_ACCESS_SUMMARY_FAILED');
       if (!response.ok) {
         setAccessSummary({ loaded: true, enabled: false, canManage: false });
         return;
@@ -1442,7 +1434,7 @@ export default function VisorDocumentoPage() {
         canManage: payload.canManage === true,
       });
       if (
-        searchParams.get('tab') === 'access' &&
+        accessTabRequested &&
         payload.enabled === true &&
         payload.canManage === true
       ) {
@@ -1451,7 +1443,7 @@ export default function VisorDocumentoPage() {
     } catch {
       setAccessSummary((current) => ({ ...current, loaded: true }));
     }
-  }, [docId, searchParams, user]);
+  }, [accessTabRequested]);
 
   const handleLegalHoldChanged = useCallback(
     (summary: { hasHistory: boolean; activeCount: number }) => {
@@ -1479,15 +1471,6 @@ export default function VisorDocumentoPage() {
     },
     []
   );
-
-  useEffect(() => {
-    if (!embedded) void refreshLegalHoldSummary();
-  }, [embedded, refreshLegalHoldSummary]);
-  useEffect(() => {
-    if (embedded) return;
-    const timer = window.setTimeout(() => void refreshAccessSummary(), 0);
-    return () => window.clearTimeout(timer);
-  }, [embedded, refreshAccessSummary]);
 
   const refreshPackageReadiness = useCallback(async () => {
     if (!docId || !user) return;
@@ -2925,14 +2908,17 @@ export default function VisorDocumentoPage() {
     [docId, editingMetadataValue]
   );
 
-  const loadDocumentPermissions = useCallback(async () => {
+  const loadDocumentPermissions = useCallback(async (initialResponse?: Response | null) => {
     if (!docId || !userId) return;
     setPermissionsLoading(true);
     setPermissionsError(null);
     try {
-      const response = await fetch(`/api/documentos/${encodeURIComponent(docId)}/permissions`, {
-        headers: await apiAuthHeaders(),
-      });
+      const response = initialResponse === undefined
+        ? await fetch(`/api/documentos/${encodeURIComponent(docId)}/permissions`, {
+            headers: await apiAuthHeaders(),
+          })
+        : initialResponse;
+      if (!response) throw new Error('No fue posible consultar los permisos.');
       if (response.status === 403) {
         setDocumentPermissions([]);
         setCanManagePermissions(false);
@@ -3034,8 +3020,71 @@ export default function VisorDocumentoPage() {
   };
 
   useEffect(() => {
-    if (actionTab !== 'descargas') void loadDocumentPermissions();
-  }, [actionTab, loadDocumentPermissions]);
+    if (embedded && actionTab !== 'descargas') void loadDocumentPermissions();
+  }, [actionTab, embedded, loadDocumentPermissions]);
+
+  useEffect(() => {
+    if (embedded || !docId || !userId) return;
+    const controller = new AbortController();
+    const pending = new Map([
+      ['legal-hold', applyLegalHoldSummary],
+      ['view-access', applyAccessSummary],
+      ['permissions', loadDocumentPermissions],
+    ]);
+    setPermissionsLoading(true);
+    setPermissionsError(null);
+
+    const loadControls = async () => {
+      try {
+        const response = await fetch(`/api/documentos/${encodeURIComponent(docId)}/viewer-controls`, {
+          headers: await apiAuthHeaders(),
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        if (!response.ok) {
+          for (const apply of pending.values()) void apply(response.clone());
+          pending.clear();
+          return;
+        }
+        if (!response.body) return;
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        const applyLine = (line: string) => {
+          if (!line.trim() || controller.signal.aborted) return;
+          const { part, status, body } = JSON.parse(line) as {
+            part: string;
+            status: number;
+            body: unknown;
+          };
+          const apply = pending.get(part);
+          if (!apply) return;
+          const result = Response.json(body, { status });
+          pending.delete(part);
+          void apply(result);
+        };
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() ?? '';
+          lines.forEach(applyLine);
+        }
+        applyLine(buffer + decoder.decode());
+      } catch {
+        // Already delivered reads remain usable when the stream fails.
+      } finally {
+        if (!controller.signal.aborted) {
+          for (const apply of pending.values()) void apply(null);
+        }
+      }
+    };
+    void loadControls();
+    return () => controller.abort();
+  }, [applyAccessSummary, applyLegalHoldSummary, docId, embedded, loadDocumentPermissions, userId]);
 
   // ── Load document + participants + activity ────────────────────────────────
   useEffect(() => {

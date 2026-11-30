@@ -4,6 +4,8 @@ import { createAnonClient, createServiceClient } from '@/lib/supabase/server';
 import { isDefinitivelyInvalidAuthToken } from '@/lib/supabase/auth-verification';
 import { canEditUnsignedDocument } from '@/lib/documents/workspace-actions.server';
 
+import { verifyDocumentBearer } from '@/lib/documents/bootstrap-auth.server';
+
 type AccessLevel = 'view' | 'download' | 'evidence';
 const levels = new Set<AccessLevel>(['view', 'download', 'evidence']);
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -13,10 +15,9 @@ async function authorize(request: NextRequest, documentId: string) {
   const authorization = request.headers.get('authorization');
   const token = authorization?.startsWith('Bearer ') ? authorization.slice(7).trim() : '';
   if (!token) return { response: NextResponse.json({ error: 'Debes iniciar sesión.' }, { status: 401 }) };
-  const { data, error: authError } = await createAnonClient().auth.getUser(token).catch(() => ({
-    data: { user: null },
-    error: { status: 503 },
-  }));
+  const { data, error: authError } = await verifyDocumentBearer(token, () =>
+    createAnonClient().auth.getUser(token)
+  ).catch(() => ({ data: { user: null }, error: { status: 503 } }));
   const user = data.user;
   if (authError && !isDefinitivelyInvalidAuthToken(authError)) {
     return { response: NextResponse.json(

@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { NextRequest } from 'next/server.js';
 
 const stubs={
+  'server-only':'export {};',
   'next/server':"export {NextRequest,NextResponse} from 'next/server.js';",
   '@/lib/supabase/server':`
     export const createAnonClient=()=>globalThis.__permissionAuthQA.client;
