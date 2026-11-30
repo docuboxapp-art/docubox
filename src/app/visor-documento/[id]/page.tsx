@@ -3045,6 +3045,7 @@ export default function VisorDocumentoPage() {
       return () => window.cancelAnimationFrame(loadingFrame);
     }
     const supabase = createClient();
+    const documentLoadController = new AbortController();
 
     const loadDocument = async () => {
       setLoading(true);
@@ -3126,29 +3127,52 @@ export default function VisorDocumentoPage() {
         const requestedFileVariant = data.additional_access_level ? 'certified' : 'original';
         const viewerFileUrl = `/api/documentos/${encodeURIComponent(docId)}/viewer-file?variant=${requestedFileVariant}`;
 
-        // Preserve the existing loading state and visible values while removing
-        // three sequential round trips from the viewer bootstrap.
-        const [profileResult, folderResult, metadataResult] = await Promise.all([
+        // An absent source column can indicate an older schema. Fields can also
+        // identify a legacy template even when the source column is null.
+        const isStandalonePdf =
+          data.file_type === 'application/pdf' &&
+          !data.additional_access_level &&
+          data.source_template_id === null &&
+          (data.campos_solicitados === null ||
+            (Array.isArray(data.campos_solicitados) && data.campos_solicitados.length === 0));
+        const deferPdfDetails = isStandalonePdf && data.estado !== 'completado';
+        const queryPdfMetadata = () =>
+          supabase
+            .from('document_metadata')
+            .select(
+              'pdf_page_count, pdf_is_native, pdf_has_acroform, pdf_has_prior_sigs, pdf_author, pdf_creator_software, pdf_created_at, pdf_modified_at, pdf_metadata_raw, analyzed_at'
+            )
+            .eq('documentos_id', docId);
+
+        const ownerNameRequest =
           data.owner_id && !data.owner_nombre && !data.additional_access_level
-            ? loadVisibleProfileCards([data.owner_id]).catch(() => [])
-            : [],
+            ? loadVisibleProfileCards([data.owner_id]).then(
+                (cards) => cards[0]?.name,
+                () => undefined
+              )
+            : undefined;
+        const deferredOwnerName = deferPdfDetails ? ownerNameRequest : undefined;
+        const [profileName, folderResult, metadataResult] = await Promise.all([
+          deferredOwnerName ? undefined : ownerNameRequest,
           data.carpeta_id && !data.additional_access_level
             ? supabase.from('carpetas').select('nombre').eq('id', data.carpeta_id).single()
             : Promise.resolve({ data: null }),
-          data.additional_access_level
+          data.additional_access_level || deferPdfDetails
             ? Promise.resolve({ data: null })
-            : supabase
-                .from('document_metadata')
-                .select(
-                  'pdf_page_count, pdf_is_native, pdf_has_acroform, pdf_has_prior_sigs, pdf_author, pdf_creator_software, pdf_created_at, pdf_modified_at, pdf_metadata_raw, analyzed_at'
-                )
-                .eq('documentos_id', docId)
-                .maybeSingle(),
+            : queryPdfMetadata().maybeSingle(),
         ]);
 
-        const ownerNombre =
-          data.owner_nombre || profileResult[0]?.name || 'Usuario';
+        const ownerNombre = data.owner_nombre || profileName || 'Usuario';
         const carpetaNombre = folderResult.data?.nombre || 'Sin carpeta';
+        const rawParts: any[] = data.participantes || [];
+        const ownerAsParticipant = (name: string): Participante => ({
+          id: data.owner_id,
+          nombre: name,
+          email: '',
+          estado: 'pendiente',
+          metodo_firma: 'Firma Autógrafa Digital',
+          orden: 1,
+        });
 
         const loadedDocument: DocumentData = {
           ...data,
@@ -3177,8 +3201,39 @@ export default function VisorDocumentoPage() {
           metadata: metadataResult.data || null,
         };
         setDocument(loadedDocument);
+        if (deferPdfDetails && !documentLoadController.signal.aborted) {
+          void Promise.resolve(
+            queryPdfMetadata().abortSignal(documentLoadController.signal).maybeSingle()
+          ).then(
+            ({ data: metadata }) => {
+              if (!metadata || documentLoadController.signal.aborted) return;
+              setDocument((current) =>
+                current?.id === docId ? { ...current, metadata } : current
+              );
+            },
+            () => {}
+          );
+        }
+        if (deferredOwnerName) {
+          void deferredOwnerName.then((name) => {
+            if (!name || documentLoadController.signal.aborted) return;
+            setDocument((current) =>
+              current?.id === docId ? { ...current, owner_nombre: name } : current
+            );
+            if (rawParts.length === 0 && name !== 'Usuario') {
+              setParticipantes((current) =>
+                current.length ? current : [ownerAsParticipant(name)]
+              );
+            }
+          });
+        }
         void (async () => {
           try {
+            // Apply the authorized details after the profile-card fallback, as before.
+            if (deferredOwnerName) {
+              await deferredOwnerName;
+              if (documentLoadController.signal.aborted) return;
+            }
             const response = await fetch(
               `/api/documentos/obtener?id=${encodeURIComponent(docId)}&includeDetails=1`,
               { headers: await apiAuthHeaders() }
@@ -3209,7 +3264,7 @@ export default function VisorDocumentoPage() {
             setDocument((current) => current?.id === docId ? { ...current, version_number: null } : current);
           }
         })();
-        const resolvedTemplate = data.source_form_response_id
+        const resolvedTemplate = data.source_form_response_id || isStandalonePdf
           ? null
           : await loadTemplateDocumentSource({
               documentId: docId,
@@ -3220,8 +3275,6 @@ export default function VisorDocumentoPage() {
         setTemplateDocument(resolvedTemplate);
 
         if (!embedded) void loadAdditionalMetadata();
-
-        const rawParts: any[] = data.participantes || [];
 
         if (rawParts.length > 0) {
           const mapped: Participante[] = rawParts.map((p: any, idx: number) => ({
@@ -3290,17 +3343,8 @@ export default function VisorDocumentoPage() {
               }
             }
           }
-        } else if (ownerNombre !== 'Usuario') {
-          setParticipantes([
-            {
-              id: data.owner_id,
-              nombre: ownerNombre,
-              email: '',
-              estado: 'pendiente',
-              metodo_firma: 'Firma Autógrafa Digital',
-              orden: 1,
-            },
-          ]);
+        } else if (ownerNombre !== 'Usuario' || deferPdfDetails) {
+          setParticipantes(ownerNombre !== 'Usuario' ? [ownerAsParticipant(ownerNombre)] : []);
         }
       } catch (err: any) {
         console.error('[visor-documento] Error loading document:', err);
@@ -3709,7 +3753,7 @@ export default function VisorDocumentoPage() {
     loadDocument();
     if (!embedded) loadActivity();
     loadParticipationResponses();
-    if (embedded) return;
+    if (embedded) return () => documentLoadController.abort();
     // Log document view after a short delay to ensure user is authenticated
     const viewTimer = setTimeout(() => {
       if (userId && docId) {
@@ -3731,7 +3775,10 @@ export default function VisorDocumentoPage() {
           );
       }
     }, 1500);
-    return () => clearTimeout(viewTimer);
+    return () => {
+      clearTimeout(viewTimer);
+      documentLoadController.abort();
+    };
   }, [authLoading, docId, embedded, loadAdditionalMetadata, userDisplayName, userEmail, userId]);
 
   // ── Load chat messages ─────────────────────────────────────────────────────
