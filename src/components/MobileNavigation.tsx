@@ -25,6 +25,7 @@ export default function MobileNavigation({
   onWorkspaceChange,
   pathname,
   isActive,
+  onNavigate,
   onClose,
   isDark,
   onThemeChange,
@@ -38,6 +39,7 @@ export default function MobileNavigation({
   onWorkspaceChange: (id: string) => void;
   pathname: string;
   isActive: (href: string) => boolean;
+  onNavigate: (href: string) => void;
   onClose: () => void;
   isDark: boolean;
   onThemeChange: () => void;
@@ -243,6 +245,7 @@ export default function MobileNavigation({
                           href={href}
                           prefetch={false}
                           onClick={closeMenu}
+                          onNavigate={() => onNavigate(href)}
                           aria-current={selected ? 'page' : undefined}
                           className={`flex min-h-11 items-center gap-2.5 rounded-lg px-3 py-2 text-sm ${focusRing} ${selected ? 'bg-primary/10 font-semibold text-primary dark:text-blue-300' : 'font-medium text-foreground hover:bg-muted'}`}
                         >

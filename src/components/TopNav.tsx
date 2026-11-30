@@ -59,6 +59,7 @@ import {
 } from 'lucide-react';
 import { useWorkspace, type Workspace } from '@/contexts/WorkspaceContext';
 import { createClient } from '@/lib/supabase/client';
+import { startWorkspaceListNavigation } from '@/lib/documents/workspace-list-request';
 import { joinWorkspaceByCode } from '@/lib/workspace-invitation';
 import { updateNotifications } from '@/lib/notifications/client';
 import {
@@ -313,7 +314,7 @@ export default function TopNav() {
     setActiveWorkspace,
     refreshWorkspaces,
   } = useWorkspace();
-  const { user, userProfile, signOut } = useAuth();
+  const { user, userProfile, session, signOut } = useAuth();
   const userId = user?.id ?? '';
   const { isDark, toggleTheme } = useTheme();
   const { isModuleActive, loading: modulesLoading } = useAppModules();
@@ -489,6 +490,13 @@ export default function TopNav() {
       return pathname.startsWith('/colabora');
     }
     return pathname === base;
+  };
+
+  const startWorkspaceNavigation = (href: string) => {
+    if (href !== '/mi-espacio' || pathname === href) return;
+    if (userId && session?.user?.id === userId && session.access_token) {
+      startWorkspaceListNavigation(session.access_token);
+    }
   };
 
   const handleSelectWorkspace = (ws: Workspace) => {
@@ -1523,6 +1531,7 @@ export default function TopNav() {
                   key={tab.label}
                   href={tab.href}
                   prefetch={false}
+                  onNavigate={() => startWorkspaceNavigation(tab.href)}
                   className={`relative flex h-10 items-center gap-2 whitespace-nowrap px-4 py-2 text-sm font-500 transition-all duration-150 ${
                     isActive
                       ? 'font-600 text-primary after:absolute after:inset-x-4 after:bottom-0 after:h-0.5 after:bg-primary'
@@ -1565,6 +1574,7 @@ export default function TopNav() {
           }}
           pathname={pathname}
           isActive={getTabActive}
+          onNavigate={startWorkspaceNavigation}
           onClose={closeMobileMenu}
           isDark={isDark}
           onThemeChange={toggleTheme}
@@ -1593,6 +1603,7 @@ export default function TopNav() {
                     key={item.label}
                     href={item.href}
                     prefetch={false}
+                    onNavigate={() => startWorkspaceNavigation(item.href)}
                     aria-current={isActive ? 'page' : undefined}
                     className={`group relative flex min-h-10 items-center gap-3 rounded-md border px-3 py-2 text-sm transition-all duration-150 ${
                       isActive

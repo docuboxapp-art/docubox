@@ -108,6 +108,10 @@ import { useAppModules } from '@/contexts/AppModulesContext';
 import { LegalHoldBadge } from '@/components/documents/LegalHoldBadge';
 import { DocumentPriorityBadge } from '@/components/documents/DocumentPriorityBadge';
 import { getTrashCountdown } from '@/lib/documents/trash-countdown';
+import {
+  takeWorkspaceListNavigation,
+  WORKSPACE_LIST_ENDPOINT,
+} from '@/lib/documents/workspace-list-request';
 import { canEditDocumentInProgress, canRenameDocument, type WorkspaceDocumentTab } from '@/lib/documents/workspace-actions';
 import {
   operationalPriorityRank,
@@ -165,9 +169,10 @@ async function isRetryableDocumentLoadResponse(response: Response) {
 
 async function fetchDocumentData(
   input: Parameters<typeof fetch>[0],
-  init?: Parameters<typeof fetch>[1]
+  init?: Parameters<typeof fetch>[1],
+  startedResponse?: Promise<Response | null>
 ) {
-  let response = await fetch(input, init);
+  let response = (await startedResponse) ?? (await fetch(input, init));
 
   for (const fallbackDelay of DOCUMENT_LOAD_RETRY_DELAYS_MS) {
     if (!(await isRetryableDocumentLoadResponse(response))) return response;
@@ -204,11 +209,12 @@ function fetchInitialDocumentLists(token: string, includeMetadata = false) {
     let metadataReceived = !includeMetadata;
     try {
       const response = await fetchDocumentData(
-        `/api/documentos/read-bootstrap${includeMetadata ? '?metadata=1' : ''}`,
+        `${WORKSPACE_LIST_ENDPOINT}${includeMetadata ? '?metadata=1' : ''}`,
         {
           headers: { Authorization: `Bearer ${token}` },
           cache: 'no-store',
-        }
+        },
+        includeMetadata ? takeWorkspaceListNavigation(token) : undefined
       );
       if (!response.ok || !response.body) throw new Error(`Bootstrap failed: ${response.status}`);
 
