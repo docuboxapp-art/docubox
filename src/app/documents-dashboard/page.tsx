@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import Link from 'next/link';
 import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
@@ -83,6 +83,9 @@ interface DashboardMetrics {
   docsTotal: number;
   planName: string;
 }
+
+type DashboardRows = { userId: string; rows: any[] };
+const EMPTY_DASHBOARD_ROWS: any[] = [];
 
 interface WidgetDef {
   id: string;
@@ -198,9 +201,16 @@ export default function DocumentsDashboardPage() {
     docsTotal: 2,
     planName: 'Plan Gratuito',
   });
-  const [dashboardOwnedDocuments, setDashboardOwnedDocuments] = useState<any[]>([]);
-  const [dashboardParticipations, setDashboardParticipations] = useState<any[]>([]);
-  const [dashboardDocumentsLoading, setDashboardDocumentsLoading] = useState(true);
+  const [ownedSnapshot, setOwnedSnapshot] = useState<DashboardRows | null>(null);
+  const [participationsSnapshot, setParticipationsSnapshot] = useState<DashboardRows | null>(null);
+  const dashboardUserId = user?.id;
+  const ownedDocumentsLoading = !ownedSnapshot || ownedSnapshot.userId !== dashboardUserId;
+  const participationsLoading = !participationsSnapshot || participationsSnapshot.userId !== dashboardUserId;
+  const dashboardOwnedDocuments = ownedDocumentsLoading ? EMPTY_DASHBOARD_ROWS : ownedSnapshot.rows;
+  const dashboardParticipations = participationsLoading ? EMPTY_DASHBOARD_ROWS : participationsSnapshot.rows;
+  const dashboardDocumentsLoading = ownedDocumentsLoading || participationsLoading;
+  const [dashboardRefreshing, setDashboardRefreshing] = useState(false);
+  const dashboardRequest = useRef(0);
 
   // Personalizar mode
   const [customizing, setCustomizing] = useState(false);
@@ -211,24 +221,37 @@ export default function DocumentsDashboardPage() {
   const [draggedId, setDraggedId] = useState<string | null>(null);
 
   const loadDashboardData = useCallback(
-    async (currentUserId: string) => {
+    async (currentUserId: string, signal: AbortSignal) => {
       try {
         setUserId(currentUserId);
 
-        // These independent lookups are intentionally concurrent for the first dashboard render.
-        const [{ data: profile }, { data: sub }] = await Promise.all([
-          supabase
-            .from('user_profiles')
-            .select('dashboard_layout')
-            .eq('id', currentUserId)
-            .single(),
-          supabase
-            .from('subscriptions')
-            .select('documents_used, documents_limit, plan_id, subscription_plans(name)')
-            .eq('user_id', currentUserId)
-            .eq('status', 'active')
-            .single(),
-        ]);
+        // Publish each result when it arrives so a slow plan lookup cannot hold the saved layout.
+        const planRequest = supabase
+          .from('subscriptions')
+          .select('documents_used, documents_limit, plan_id, subscription_plans(name)')
+          .eq('user_id', currentUserId)
+          .eq('status', 'active')
+          .abortSignal(signal)
+          .single()
+          .then(
+            ({ data: sub }) => {
+              if (signal.aborted) return;
+              const planData = sub?.subscription_plans as { name?: string } | null;
+              setMetrics({
+                docsUsed: sub?.documents_used ?? 0,
+                docsTotal: sub?.documents_limit ?? 2,
+                planName: planData?.name ?? 'Plan Gratuito',
+              });
+            },
+            () => {}
+          );
+        const { data: profile } = await supabase
+          .from('user_profiles')
+          .select('dashboard_layout')
+          .eq('id', currentUserId)
+          .abortSignal(signal)
+          .single();
+        if (signal.aborted) return;
 
         // Load saved layout
         if (profile?.dashboard_layout) {
@@ -327,13 +350,7 @@ export default function DocumentsDashboardPage() {
           }
         }
 
-        const planData = sub?.subscription_plans as { name?: string } | null;
-
-        setMetrics({
-          docsUsed: sub?.documents_used ?? 0,
-          docsTotal: sub?.documents_limit ?? 2,
-          planName: planData?.name ?? 'Plan Gratuito',
-        });
+        await planRequest;
       } catch {
         // Keep the default dashboard state when optional profile data is unavailable.
       }
@@ -344,37 +361,44 @@ export default function DocumentsDashboardPage() {
   useEffect(() => {
     if (authLoading) return;
     if (!user?.id) return;
-    const timer = window.setTimeout(() => void loadDashboardData(user.id), 0);
-    return () => window.clearTimeout(timer);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => void loadDashboardData(user.id, controller.signal), 0);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [authLoading, loadDashboardData, user?.id]);
 
   // The four document widgets derive different views from exactly the same two datasets.
   // Loading them once avoids duplicate requests and four independent Realtime channels.
   const loadDashboardDocuments = useCallback(
     async (force = false) => {
-      if (!user?.id) {
-        setDashboardDocumentsLoading(false);
-        return;
-      }
-      setDashboardDocumentsLoading(true);
+      if (!dashboardUserId) return;
+      const request = ++dashboardRequest.current;
+      setDashboardRefreshing(force);
       try {
-        const [ownedDocuments, participations] = await Promise.all([
-          fetchDashboardOwnedDocuments(user.id, { force }),
-          fetchDashboardParticipations(user.id, { force }),
+        await Promise.all([
+          fetchDashboardOwnedDocuments(dashboardUserId, { force }).then((rows) => {
+            if (dashboardRequest.current === request) setOwnedSnapshot({ userId: dashboardUserId, rows });
+          }),
+          fetchDashboardParticipations(dashboardUserId, { force }).then((rows) => {
+            if (dashboardRequest.current === request) setParticipationsSnapshot({ userId: dashboardUserId, rows });
+          }),
         ]);
-        setDashboardOwnedDocuments(ownedDocuments);
-        setDashboardParticipations(participations);
       } finally {
-        setDashboardDocumentsLoading(false);
+        if (dashboardRequest.current === request) setDashboardRefreshing(false);
       }
     },
-    [user?.id]
+    [dashboardUserId]
   );
 
   useEffect(() => {
     if (authLoading || !user?.id) return;
     const timer = window.setTimeout(() => void loadDashboardDocuments(), 0);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      dashboardRequest.current++;
+    };
   }, [authLoading, loadDashboardDocuments, user?.id]);
 
   const refreshDashboardDocuments = useCallback(() => {
@@ -683,7 +707,8 @@ export default function DocumentsDashboardPage() {
             <EstadoParticipacionesWidget
               ownedDocs={dashboardOwnedDocuments}
               participaciones={dashboardParticipations}
-              loading={dashboardDocumentsLoading}
+              ownedDocumentsLoading={ownedDocumentsLoading}
+              participationsLoading={participationsLoading}
               userId={user?.id ?? ''}
               userEmail={user?.email ?? ''}
             />
@@ -719,7 +744,9 @@ export default function DocumentsDashboardPage() {
             <DocumentosSinRevisionWidget
               ownedDocs={dashboardOwnedDocuments}
               participaciones={dashboardParticipations}
-              loading={dashboardDocumentsLoading}
+              ownedDocumentsLoading={ownedDocumentsLoading}
+              participationsLoading={participationsLoading}
+              refreshing={dashboardRefreshing}
               onRefresh={refreshDashboardDocuments}
               userId={user?.id ?? ''}
               userEmail={user?.email ?? ''}
@@ -736,7 +763,7 @@ export default function DocumentsDashboardPage() {
             onDrop={() => handleDrop(w.id)}
           >
             <CustomizeOverlay />
-            <ActivityAuditLog />
+            <ActivityAuditLog deferOffscreenLoad={dashboardDocumentsLoading} />
           </div>
         );
 

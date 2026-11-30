@@ -13,14 +13,18 @@ interface DocItem {
 export default function DocumentosSinRevisionWidget({
   ownedDocs,
   participaciones,
-  loading,
+  ownedDocumentsLoading,
+  participationsLoading,
+  refreshing,
   onRefresh,
   userId,
   userEmail,
 }: {
   ownedDocs: any[];
   participaciones: any[];
-  loading: boolean;
+  ownedDocumentsLoading: boolean;
+  participationsLoading: boolean;
+  refreshing: boolean;
   onRefresh: () => void;
   userId: string;
   userEmail: string;
@@ -66,7 +70,10 @@ export default function DocumentosSinRevisionWidget({
     return { propiosDocs: propios, participantesDocs: participantes };
   }, [ownedDocs, participaciones, userEmail, userId]);
 
-  const docs = activeTab === 'no_revisados_por_mi' ? propiosDocs : participantesDocs;
+  const reviewsByMe = activeTab === 'no_revisados_por_mi';
+  const docs = reviewsByMe ? propiosDocs : participantesDocs;
+  const loading = reviewsByMe ? participationsLoading : ownedDocumentsLoading;
+  const refreshPending = loading || refreshing;
 
   return (
     <section className="overflow-hidden rounded-lg border border-slate-200/90 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
@@ -75,10 +82,10 @@ export default function DocumentosSinRevisionWidget({
           <h2 className="text-sm font-600 text-slate-950">Documentos sin revisión</h2>
           <button
             onClick={onRefresh}
-            disabled={loading}
+            disabled={refreshPending}
             className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-600 text-slate-600 transition-colors hover:border-slate-300 hover:bg-slate-50 disabled:opacity-50"
           >
-            <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
+            <RefreshCw size={14} className={refreshPending ? 'animate-spin' : ''} />
             Actualizar
           </button>
         </div>

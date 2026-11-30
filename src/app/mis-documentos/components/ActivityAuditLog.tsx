@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   CheckCircle2,
   XCircle,
@@ -238,13 +238,25 @@ const TIME_LABELS: Record<TimeFilter, string> = {
 
 // ─── Component ────────────────────────────────────────────────────────────────
 
-export default function ActivityAuditLog() {
+export default function ActivityAuditLog({ deferOffscreenLoad = false }: { deferOffscreenLoad?: boolean }) {
   const { user } = useAuth();
   const { activeWorkspace } = useWorkspace();
   const userId = user?.id ?? '';
   const userEmail = user?.email ?? '';
   const workspaceId = activeWorkspace?.id ?? '';
   const supabase = useMemo(() => createClient(), []);
+  const sectionRef = useRef<HTMLElement>(null);
+  const [hasEnteredViewport, setHasEnteredViewport] = useState(false);
+  const canLoad = !deferOffscreenLoad || hasEnteredViewport;
+
+  useEffect(() => {
+    if (canLoad || !sectionRef.current) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) setHasEnteredViewport(true);
+    });
+    observer.observe(sectionRef.current);
+    return () => observer.disconnect();
+  }, [canLoad]);
 
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [auditLogEntries, setAuditLogEntries] = useState<AuditLogEntry[]>([]);
@@ -406,11 +418,12 @@ export default function ActivityAuditLog() {
   }, [supabase, timeFilter, userEmail, userId, workspaceId]);
 
   useEffect(() => {
+    if (!canLoad) return;
     const timer = window.setTimeout(() => {
       void loadData();
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [loadData]);
+  }, [canLoad, loadData]);
 
   // ─── Filtered data ──────────────────────────────────────────────────────────
 
@@ -432,7 +445,7 @@ export default function ActivityAuditLog() {
   const urgentCount = expirationAlerts.filter((a) => a.daysLeft >= 0 && a.daysLeft <= 3).length;
 
   return (
-    <section className="overflow-hidden rounded-lg border border-slate-200/90 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+    <section ref={sectionRef} className="overflow-hidden rounded-lg border border-slate-200/90 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
       {/* Header */}
       <div className="border-b border-slate-100 px-5 py-4">
         <div className="flex items-center justify-between flex-wrap gap-3">

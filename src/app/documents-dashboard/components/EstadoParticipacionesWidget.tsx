@@ -86,13 +86,15 @@ function PeriodFilter({ value, onChange }: { value: string; onChange: (v: string
 export default function EstadoParticipacionesWidget({
   ownedDocs,
   participaciones,
-  loading,
+  ownedDocumentsLoading,
+  participationsLoading,
   userId,
   userEmail,
 }: {
   ownedDocs: any[];
   participaciones: any[];
-  loading: boolean;
+  ownedDocumentsLoading: boolean;
+  participationsLoading: boolean;
   userId: string;
   userEmail: string;
 }) {
@@ -328,6 +330,7 @@ export default function EstadoParticipacionesWidget({
 
   const items =
     activeTab === 'mis_participaciones' ? misParticipacionesItems : participantesEnMisDocsItems;
+  const loading = activeTab === 'mis_participaciones' ? participationsLoading : ownedDocumentsLoading;
 
   return (
     <section className="overflow-hidden rounded-lg border border-slate-200/90 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)]">

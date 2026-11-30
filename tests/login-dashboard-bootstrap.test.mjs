@@ -104,10 +104,10 @@ test('dashboard reuses the hydrated auth user and loads independent data concurr
   assert.match(dashboardSource, /const \{ user, loading: authLoading \} = useAuth\(\);/);
   assert.match(
     dashboardSource,
-    /const \[\{ data: profile \}, \{ data: sub \}\] = await Promise\.all\(/
+    /const planRequest = supabase[\s\S]*?\.from\('subscriptions'\)[\s\S]*?const \{ data: profile \} = await supabase[\s\S]*?\.from\('user_profiles'\)[\s\S]*?await planRequest;/
   );
   assert.doesNotMatch(dashboardSource, /supabase\.auth\.getUser\(\)/);
-  assert.match(dashboardSource, /void loadDashboardData\(user\.id\)/);
+  assert.match(dashboardSource, /void loadDashboardData\(user\.id, controller\.signal\)/);
 });
 
 test('dashboard loads shared document data once and widgets only render that shared state', () => {
@@ -119,7 +119,20 @@ test('dashboard loads shared document data once and widgets only render that sha
   assert.match(participationsSource, /if \(pendingOwnedDocuments\.get\(userId\) === request\)/);
   assert.match(participationsSource, /mis-participaciones\?view=dashboard/);
   assert.doesNotMatch(participationsSource, /view=dashboard&exclude_owned=true/);
-  assert.match(dashboardSource, /const \[ownedDocuments, participations\] = await Promise\.all\(/);
+  assert.match(
+    dashboardSource,
+    /await Promise\.all\(\[[\s\S]*?fetchDashboardOwnedDocuments\(dashboardUserId, \{ force \}\)\.then[\s\S]*?fetchDashboardParticipations\(dashboardUserId, \{ force \}\)\.then/
+  );
+  assert.match(dashboardSource, /const dashboardDocumentsLoading = ownedDocumentsLoading \|\| participationsLoading;/);
+  assert.match(
+    estadoParticipacionesSource,
+    /const loading = activeTab === 'mis_participaciones' \? participationsLoading : ownedDocumentsLoading;/
+  );
+  assert.match(sinRevisionSource, /const loading = reviewsByMe \? participationsLoading : ownedDocumentsLoading;/);
+  assert.match(dashboardSource, /const ownedDocumentsLoading = !ownedSnapshot \|\| ownedSnapshot\.userId !== dashboardUserId;/);
+  assert.match(dashboardSource, /const participationsLoading = !participationsSnapshot \|\| participationsSnapshot\.userId !== dashboardUserId;/);
+  assert.match(dashboardSource, /<ActivityAuditLog deferOffscreenLoad=\{dashboardDocumentsLoading\} \/>/);
+  assert.match(activitySource, /const canLoad = !deferOffscreenLoad \|\| hasEnteredViewport;/);
   assert.match(
     dashboardSource,
     /useDocumentRealtime\(user\?\.id, refreshDashboardDocuments, 'documents-dashboard'\)/
