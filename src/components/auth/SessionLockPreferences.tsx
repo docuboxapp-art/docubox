@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { Clock3, Loader2 } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
+import { withSessionActionDeadline } from '@/lib/security/session-action-deadline';
 
 const OPTIONS = [
   { minutes: 5, label: '5 min' },
@@ -19,6 +20,8 @@ type Props = {
   userId?: string;
   currentMinutes?: number;
   currentDismissed?: boolean;
+  disabled?: boolean;
+  onSaved?: () => Promise<void>;
 };
 
 export function SessionLockPreferences({
@@ -26,6 +29,8 @@ export function SessionLockPreferences({
   userId,
   currentMinutes = 45,
   currentDismissed = false,
+  disabled = false,
+  onSaved,
 }: Props) {
   const [minutes, setMinutes] = useState(currentMinutes);
   const [dismissed, setDismissed] = useState(currentDismissed);
@@ -35,20 +40,28 @@ export function SessionLockPreferences({
   const changed = minutes !== currentMinutes || dismissed !== currentDismissed;
 
   const save = async () => {
-    if (!userId || !changed || saving) return;
+    if (!userId || !changed || saving || disabled) return;
     setSaving(true);
     setError('');
     const supabase = createClient();
     try {
-      const { data, error: updateError } = await supabase
-        .from('user_profiles')
-        .update({ session_lock_minutes: minutes, session_warning_dismissed: dismissed })
-        .eq('id', userId)
-        .select('id')
-        .single();
+      const { data, error: updateError } = await withSessionActionDeadline((signal) =>
+        supabase
+          .from('user_profiles')
+          .update({ session_lock_minutes: minutes, session_warning_dismissed: dismissed })
+          .eq('id', userId)
+          .select('id')
+          .abortSignal(signal)
+          .single()
+      );
       if (updateError || !data) throw updateError || new Error('No se guardó la preferencia.');
 
       // The changed deadline must never continue under a previously authenticated view.
+      if (onSaved) {
+        await onSaved();
+        return;
+      }
+
       const { error: signOutError } = await supabase.auth.signOut({ scope: 'local' });
       if (signOutError) throw signOutError;
       try {
@@ -84,7 +97,7 @@ export function SessionLockPreferences({
           </p>
         </div>
       </div>
-      <fieldset className="flex flex-wrap gap-2" disabled={saving}>
+      <fieldset className="flex flex-wrap gap-2" disabled={saving || disabled}>
         <legend className="sr-only">Tiempo de inactividad</legend>
         {OPTIONS.map((option) => (
           <label
@@ -108,14 +121,13 @@ export function SessionLockPreferences({
           type="checkbox"
           className="mt-1 accent-primary"
           checked={dismissed}
-          disabled={saving}
+          disabled={saving || disabled}
           onChange={(event) => setDismissed(event.target.checked)}
         />
         <span>No volver a mostrar el aviso previo al cierre de sesión</span>
       </label>
       <p className="text-xs leading-5 text-muted-foreground">
-        Aunque ocultes el aviso, la sesión se cerrará al cumplirse el tiempo. Podrás cambiar esta
-        opción en Mi perfil → Seguridad.
+        Si ocultas el aviso, tu sesión se cerrará al cumplirse el tiempo de inactividad.
       </p>
       {error && (
         <p role="alert" className="text-xs text-red-600">
@@ -124,7 +136,7 @@ export function SessionLockPreferences({
       )}
       <button
         type="button"
-        disabled={!changed || saving}
+        disabled={!changed || saving || disabled}
         onClick={() => void save()}
         className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-primary px-4 text-sm font-600 text-white hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
       >

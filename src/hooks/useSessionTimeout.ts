@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef } from 'react';
 import { usePathname } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import { redirectExpiredAccountSession } from '@/lib/security/session-expiry-navigation';
+import { withSessionActionDeadline } from '@/lib/security/session-action-deadline';
 
 const WARNING_BEFORE_MS = 2 * 60 * 1000;
 const ACTIVITY_DEBOUNCE_MS = 1_000;
@@ -23,7 +24,7 @@ const SESSION_BOOTSTRAP_PATHS = [
 // Deliberately excludes mousemove, scroll, polling and background work.
 const HUMAN_ACTIVITY_EVENTS = ['pointerdown', 'keydown', 'touchstart', 'popstate'] as const;
 
-type SessionExpiryReason = 'inactivity' | 'absolute';
+type SessionSignOutReason = 'inactivity' | 'absolute' | 'preferences';
 
 type SessionPolicy = {
   active: boolean;
@@ -57,7 +58,7 @@ function isExplicitlyInvalidSession(error: SessionPolicyError) {
 }
 
 export interface SessionTimeoutOptions {
-  onShowWarning: () => void;
+  onShowWarning: (expiresAt: number) => void;
   onHideWarning: () => void;
   onBeforeSignOut?: () => void;
   warningVisible?: boolean;
@@ -126,7 +127,7 @@ export function useSessionTimeout(isAuthenticated: boolean, options: SessionTime
   }, []);
 
   const executeSignOut = useCallback(
-    async (reason: SessionExpiryReason) => {
+    async (reason: SessionSignOutReason, broadcast = true) => {
       if (signedOutRef.current) return;
       signedOutRef.current = true;
       clearTimers();
@@ -134,7 +135,7 @@ export function useSessionTimeout(isAuthenticated: boolean, options: SessionTime
       onBeforeSignOut?.();
 
       try {
-        channelRef.current?.postMessage({ type: 'SIGN_OUT', reason });
+        if (broadcast) channelRef.current?.postMessage({ type: 'SIGN_OUT', reason });
       } catch {
         // A closed BroadcastChannel must not prevent local sign-out.
       }
@@ -148,7 +149,11 @@ export function useSessionTimeout(isAuthenticated: boolean, options: SessionTime
         await Promise.race([signOut.then(() => undefined).catch(() => undefined), fallback]);
       } finally {
         if (fallbackTimer) clearTimeout(fallbackTimer);
-        redirectExpiredAccountSession(window.location);
+        if (reason === 'preferences') {
+          window.location.replace('/login?reason=preferences-updated');
+        } else {
+          redirectExpiredAccountSession(window.location);
+        }
       }
     },
     [clearTimers, onBeforeSignOut, onHideWarning]
@@ -163,10 +168,10 @@ export function useSessionTimeout(isAuthenticated: boolean, options: SessionTime
       if (!Number.isFinite(inactivityExpiry) || !Number.isFinite(absoluteExpiry)) return;
 
       clearTimers();
-      if (!warningVisibleRef.current) onHideWarning();
 
       const expiresAt = Math.min(inactivityExpiry, absoluteExpiry);
       const remainingMs = expiresAt - now;
+      if (remainingMs > WARNING_BEFORE_MS) onHideWarning();
 
       if (remainingMs <= 0) {
         // Local clock or another tab can be ahead of the server's activity row.
@@ -176,7 +181,7 @@ export function useSessionTimeout(isAuthenticated: boolean, options: SessionTime
       }
 
       const warningDelay = Math.max(0, remainingMs - WARNING_BEFORE_MS);
-      warningTimerRef.current = setTimeout(onShowWarning, warningDelay);
+      warningTimerRef.current = setTimeout(() => onShowWarning(expiresAt), warningDelay);
       inactivityTimerRef.current = setTimeout(() => {
         verifyExpiryRef.current();
       }, remainingMs);
@@ -198,12 +203,20 @@ export function useSessionTimeout(isAuthenticated: boolean, options: SessionTime
   }, [sessionPolicyEnabled]);
 
   const synchronizePolicy = useCallback(
-    async (recordUserActivity: boolean) => {
+    async (recordUserActivity: boolean, userRequested = false) => {
       if (!sessionPolicyEnabled || signedOutRef.current) return;
 
-      const { data, error } = await createClient().rpc('enforce_docubox_session_policy', {
-        p_record_user_activity: recordUserActivity,
-      });
+      const request = () =>
+        createClient().rpc('enforce_docubox_session_policy', {
+          p_record_user_activity: recordUserActivity,
+        });
+      const { data, error } = await (
+        userRequested
+          ? withSessionActionDeadline((signal) => request().abortSignal(signal))
+          : Promise.resolve().then(request)
+      ).catch(() => ({ data: null, error: { code: 'SESSION_POLICY_REQUEST_FAILED' } }));
+
+      if (signedOutRef.current) return false;
 
       if (error) {
         if (isExplicitlyInvalidSession(error)) {
@@ -332,30 +345,30 @@ export function useSessionTimeout(isAuthenticated: boolean, options: SessionTime
     channelRef.current = channel;
     channel.onmessage = (event) => {
       if (event.data?.type !== 'SIGN_OUT' || signedOutRef.current) return;
-      signedOutRef.current = true;
-      clearTimers();
-      onHideWarning();
-      onBeforeSignOut?.();
-      createClient()
-        .auth.signOut({ scope: 'local' })
-        .finally(() => redirectExpiredAccountSession(window.location));
+      void executeSignOut(
+        event.data.reason === 'preferences' ? 'preferences' : 'inactivity',
+        false
+      );
     };
 
     return () => {
       channel.close();
       channelRef.current = null;
     };
-  }, [clearTimers, onBeforeSignOut, onHideWarning, sessionPolicyEnabled]);
+  }, [executeSignOut, sessionPolicyEnabled]);
 
   const continueSession = useCallback(async () => {
-    const continued = await synchronizePolicy(true);
-    if (continued) onHideWarning();
-    return continued;
-  }, [onHideWarning, synchronizePolicy]);
+    return synchronizePolicy(true, true);
+  }, [synchronizePolicy]);
 
   const signOutNow = useCallback(async () => {
     await executeSignOut('inactivity');
   }, [executeSignOut]);
 
-  return { continueSession, signOutNow };
+  const signOutAfterPreferences = useCallback(
+    () => executeSignOut('preferences'),
+    [executeSignOut]
+  );
+
+  return { continueSession, signOutNow, signOutAfterPreferences };
 }

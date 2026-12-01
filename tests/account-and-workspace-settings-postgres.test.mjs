@@ -9,8 +9,12 @@ const require = createRequire(import.meta.url);
 const runtime = '../.tmp/colabora-db-qa/node_modules/@electric-sql/pglite';
 const hasRuntime = existsSync(new URL(`${runtime}/package.json`, import.meta.url));
 const migration = await readFile('supabase/migrations/20261124124235_account_and_workspace_settings.sql', 'utf8');
+const sessionListMigration = await readFile(
+  'supabase/migrations/20261201225001_filter_expired_profile_sessions.sql',
+  'utf8'
+);
 
-test('account settings persist with workspace, recipient, session and storage isolation', { skip: !hasRuntime }, async () => {
+test('account settings persist with workspace, recipient, session and storage isolation', { skip: !hasRuntime }, async (t) => {
   const { PGlite } = require(runtime);
   const db = new PGlite();
   const [owner, member, guest, workspace, otherWorkspace, current, secondary, otherSession, invitation] =
@@ -31,12 +35,15 @@ test('account settings persist with workspace, recipient, session and storage is
         select coalesce(nullif(current_setting('request.jwt.claims', true), ''), '{}')::jsonb
       $$;
       create function auth.uid() returns uuid language sql stable as $$select (auth.jwt()->>'sub')::uuid$$;
-      create table auth.users(id uuid primary key, email_confirmed_at timestamptz);
+      create table auth.users(id uuid primary key, email_confirmed_at timestamptz, is_super_admin boolean);
       create table auth.sessions(id uuid primary key, user_id uuid references auth.users, user_agent text,
         created_at timestamptz default now(), updated_at timestamptz default now(), not_after timestamptz);
       create table auth.refresh_tokens(id uuid primary key, session_id uuid references auth.sessions on delete cascade);
       create table public.docubox_session_activity(session_id uuid primary key, user_id uuid, last_user_activity_at timestamptz,
         absolute_expired_at timestamptz, inactivity_expired_at timestamptz);
+      create table public.user_profiles(id uuid primary key, session_lock_minutes integer);
+      create table public.platform_roles(id uuid primary key, role_key text);
+      create table public.platform_staff(user_id uuid primary key, role_id uuid, status text, valid_until timestamptz);
       create table public.workspaces(id uuid primary key, owner_id uuid, name text, workspace_type text, invite_code text);
       create table public.workspace_members(id uuid default gen_random_uuid() primary key, workspace_id uuid, user_id uuid,
         status text, role text, joined_at timestamptz, access_expires_at timestamptz, unique(workspace_id, user_id));
@@ -51,7 +58,10 @@ test('account settings persist with workspace, recipient, session and storage is
       create function storage.foldername(text) returns text[] language sql immutable as $$select regexp_split_to_array($1,'/')$$;
     `);
     await db.exec(migration);
-    await db.query('insert into auth.users values($1,now()),($2,now()),($3,now())', [owner, member, guest]);
+    await db.query(
+      'insert into auth.users(id,email_confirmed_at) values($1,now()),($2,now()),($3,now())',
+      [owner, member, guest]
+    );
     await db.query("insert into public.workspaces values($1,$2,'Equipo principal','business','code-A123'),($3,$4,'Otro equipo','business','code-B123')", [workspace, owner, otherWorkspace, guest]);
     await db.query("insert into public.workspace_members (id,workspace_id,user_id,status,role) values($1,$2,$3,'active','member'),($4,$2,$5,'invited','member')", [randomUUID(), workspace, member, invitation, guest]);
     await db.query("insert into auth.sessions(id,user_id) values($1,$2),($3,$2),($4,$5)", [current, owner, secondary, otherSession, member]);
@@ -96,6 +106,66 @@ test('account settings persist with workspace, recipient, session and storage is
     assert.equal((await read('select public.join_docubox_workspace($1,$2) as name', [member, 'code-B123']))[0].name, 'Otro equipo');
     await db.exec('reset role');
     assert.equal((await read('select id from auth.refresh_tokens')).length, 0);
+
+    await t.test('listing excludes elapsed sessions before they receive an expiry marker', async () => {
+      const [idle, absolute, oldWithoutActivity, authExpired, marked, staffExpired, adminIdle] =
+        Array.from({ length: 7 }, () => randomUUID());
+      await db.query(
+        `insert into auth.sessions(id,user_id,created_at,not_after) values
+          ($2,$1,now()-interval '2 hours',null),
+          ($3,$1,now()-interval '9 hours',null),
+          ($4,$1,now()-interval '46 minutes',null),
+          ($5,$1,now()-interval '10 minutes',now()-interval '1 minute'),
+          ($6,$1,now()-interval '10 minutes',null),
+          ($8,$7,now()-interval '5 hours',null),
+          ($10,$9,now()-interval '30 minutes',null)`,
+        [owner, idle, absolute, oldWithoutActivity, authExpired, marked, member, staffExpired, guest, adminIdle]
+      );
+      await db.query(
+        `insert into public.docubox_session_activity values
+          ($2,$1,now()-interval '30 minutes',null,null),
+          ($3,$1,now()-interval '1 minute',null,null),
+          ($4,$1,now()-interval '1 minute',null,now()),
+          ($6,$5,now()-interval '1 minute',null,null),
+          ($8,$7,now()-interval '16 minutes',null,null)`,
+        [owner, idle, absolute, marked, member, staffExpired, guest, adminIdle]
+      );
+      await db.query('insert into public.user_profiles values ($1,20)', [owner]);
+      await db.query(
+        `with roles as (
+           insert into public.platform_roles values
+             (gen_random_uuid(),'DOCUBOX_ADMIN'), (gen_random_uuid(),'DOCUBOX_SUPER_ADMIN')
+           returning id, role_key
+         )
+         insert into public.platform_staff
+         select case when role_key='DOCUBOX_ADMIN' then $1::uuid else $2::uuid end,
+           id, 'active', null from roles`,
+        [member, guest]
+      );
+      const activityBefore = await read('select * from public.docubox_session_activity order by session_id');
+      await asUser(owner);
+      const list = () => read('select id,is_current,last_active_at,created_at from public.list_docubox_my_sessions()');
+      assert.deepEqual(new Set((await list()).map(({ id }) => id)), new Set([
+        current, idle, absolute, oldWithoutActivity
+      ]));
+      await db.exec('reset role');
+      await db.exec(sessionListMigration);
+      await asUser(owner);
+      const [listed] = await list();
+      assert.equal((await list()).length, 1);
+      assert.equal(listed.id, current);
+      assert.equal(listed.is_current, true);
+      assert.deepEqual(listed.last_active_at, listed.created_at);
+      await asUser(member, otherSession);
+      assert.deepEqual((await list()).map(({ id }) => id), [otherSession]);
+      await asUser(guest, adminIdle);
+      assert.deepEqual(await list(), []);
+      await db.exec('reset role; set role anon');
+      await assert.rejects(list(), /permission denied/);
+      await db.exec('reset role');
+      assert.deepEqual(await read('select * from public.docubox_session_activity order by session_id'), activityBefore);
+      assert.equal((await read('select count(*)::int as count from auth.sessions'))[0].count, 9);
+    });
   } finally {
     await db.close();
   }

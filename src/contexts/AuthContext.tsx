@@ -26,59 +26,69 @@ export const useAuth = () => {
 
 // ─── Session Timeout Warning Modal ───────────────────────────────────────────
 function SessionTimeoutModal({
-  visible,
+  expiresAt,
   onContinue,
   onSignOut,
+  onPreferencesSaved,
   userId,
   lockMinutes,
   warningDismissed,
 }: {
-  visible: boolean;
+  expiresAt: number;
   onContinue: () => Promise<boolean | undefined>;
   onSignOut: () => Promise<void>;
+  onPreferencesSaved: () => Promise<void>;
   userId?: string;
   lockMinutes?: number;
   warningDismissed?: boolean;
 }) {
-  const [remaining, setRemaining] = useState(120); // 2 minutes in seconds
+  const [now, setNow] = useState(Date.now);
   const [actionPending, setActionPending] = useState<'continue' | 'signout' | null>(null);
+  const pendingAction = useRef<typeof actionPending>(null);
+  const [feedback, setFeedback] = useState<'unavailable' | 'continued' | 'signout-failed' | null>(
+    null
+  );
 
   useEffect(() => {
-    if (!visible) return;
-    const interval = setInterval(() => {
-      setRemaining((prev) => {
-        if (prev <= 1) {
-          clearInterval(interval);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
+    const interval = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(interval);
-  }, [visible]);
+  }, []);
 
-  if (!visible) return null;
-
+  const remaining = Math.max(0, Math.ceil((expiresAt - now) / 1000));
   const mins = Math.floor(remaining / 60);
   const secs = remaining % 60;
 
   const handleContinue = async () => {
-    if (actionPending) return;
+    if (pendingAction.current) return;
+    pendingAction.current = 'continue';
     setActionPending('continue');
+    setFeedback(null);
     try {
-      await onContinue();
+      const continued = await onContinue();
+      if (pendingAction.current === 'continue') {
+        setFeedback(continued ? 'continued' : 'unavailable');
+      }
+    } catch {
+      if (pendingAction.current === 'continue') setFeedback('unavailable');
     } finally {
-      setActionPending(null);
+      if (pendingAction.current === 'continue') {
+        pendingAction.current = null;
+        setActionPending(null);
+      }
     }
   };
 
   const handleSignOut = async () => {
-    if (actionPending) return;
+    if (pendingAction.current === 'signout') return;
+    pendingAction.current = 'signout';
     setActionPending('signout');
+    setFeedback(null);
     try {
       await onSignOut();
-    } finally {
+    } catch {
+      pendingAction.current = null;
       setActionPending(null);
+      setFeedback('signout-failed');
     }
   };
 
@@ -113,7 +123,9 @@ function SessionTimeoutModal({
           <h2 id="session-timeout-title" className="text-lg font-700 text-foreground">
             ¿Sigues ahí?
           </h2>
-          <p className="text-sm text-muted-foreground mt-1">Tu sesión cerrará por inactividad en</p>
+          <p className="text-sm text-muted-foreground mt-1">
+            {remaining > 0 ? 'Tu sesión se cerrará en' : 'Verificando si tu sesión venció.'}
+          </p>
           <p className="text-3xl font-700 text-amber-500 mt-1 tabular-nums">
             {mins}:{secs.toString().padStart(2, '0')}
           </p>
@@ -122,6 +134,7 @@ function SessionTimeoutModal({
         {/* Actions */}
         <div className="flex flex-col gap-2 mt-2">
           <button
+            type="button"
             onClick={handleContinue}
             disabled={actionPending !== null}
             className="w-full py-2.5 rounded-xl bg-primary text-white text-sm font-600 hover:bg-primary/90 transition-colors disabled:cursor-wait disabled:opacity-75"
@@ -129,13 +142,29 @@ function SessionTimeoutModal({
             {actionPending === 'continue' ? 'Validando sesión...' : 'Continuar sesión'}
           </button>
           <button
+            type="button"
             onClick={handleSignOut}
-            disabled={actionPending !== null}
+            disabled={actionPending === 'signout'}
             className="w-full py-2.5 rounded-xl border border-border text-sm font-500 text-muted-foreground hover:bg-muted/50 transition-colors disabled:cursor-wait disabled:opacity-75"
           >
             {actionPending === 'signout' ? 'Cerrando sesión...' : 'Cerrar sesión ahora'}
           </button>
         </div>
+        {feedback === 'unavailable' && (
+          <p role="alert" className="text-sm text-red-600">
+            No pudimos confirmar la continuación. Puedes reintentar o cerrar sesión.
+          </p>
+        )}
+        {feedback === 'continued' && (
+          <p role="status" className="text-sm text-muted-foreground">
+            Registramos tu actividad. El límite máximo de la sesión sigue vigente.
+          </p>
+        )}
+        {feedback === 'signout-failed' && (
+          <p role="alert" className="text-sm text-red-600">
+            No pudimos cerrar la sesión. Intenta de nuevo.
+          </p>
+        )}
         {userId && typeof lockMinutes === 'number' && (
           <SessionLockPreferences
             key={`${userId}-${lockMinutes}-${warningDismissed}`}
@@ -143,6 +172,8 @@ function SessionTimeoutModal({
             userId={userId}
             currentMinutes={lockMinutes}
             currentDismissed={warningDismissed}
+            disabled={actionPending !== null}
+            onSaved={onPreferencesSaved}
           />
         )}
       </div>
@@ -159,7 +190,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const [emailVerified, setEmailVerified] = useState<boolean | null>(null);
 
   // Session timeout modal state
-  const [showTimeoutWarning, setShowTimeoutWarning] = useState(false);
+  const [timeoutWarningExpiresAt, setTimeoutWarningExpiresAt] = useState<number | null>(null);
 
   const supabase = useMemo(() => createClient(), []);
   const loadedProfileUserRef = useRef<string | null>(null);
@@ -226,15 +257,17 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   }, [fetchUserProfile, supabase]);
 
   // ── useSessionTimeout integration ─────────────────────────────────────────
-  const showSessionTimeoutWarning = useCallback(() => {
-    if (userProfile?.session_warning_dismissed !== true) setShowTimeoutWarning(true);
-  }, [userProfile?.session_warning_dismissed]);
-  const hideSessionTimeoutWarning = useCallback(() => setShowTimeoutWarning(false), []);
-  const { continueSession, signOutNow } = useSessionTimeout(!!user, {
+  const showSessionTimeoutWarning = useCallback((expiresAt: number) => {
+    setTimeoutWarningExpiresAt(expiresAt);
+  }, []);
+  const hideSessionTimeoutWarning = useCallback(() => setTimeoutWarningExpiresAt(null), []);
+  const warningVisible =
+    !!user && timeoutWarningExpiresAt !== null && userProfile?.session_warning_dismissed !== true;
+  const { continueSession, signOutNow, signOutAfterPreferences } = useSessionTimeout(!!user, {
     onShowWarning: showSessionTimeoutWarning,
     onHideWarning: hideSessionTimeoutWarning,
     onBeforeSignOut: hideSessionTimeoutWarning,
-    warningVisible: showTimeoutWarning,
+    warningVisible,
   });
 
   // ── Auth methods ──────────────────────────────────────────────────────────
@@ -323,11 +356,12 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   return (
     <AuthContext.Provider value={value}>
       {children}
-      {showTimeoutWarning && (
+      {warningVisible && timeoutWarningExpiresAt !== null && (
         <SessionTimeoutModal
-          visible
+          expiresAt={timeoutWarningExpiresAt}
           onContinue={continueSession}
           onSignOut={signOutNow}
+          onPreferencesSaved={signOutAfterPreferences}
           userId={user?.id}
           lockMinutes={userProfile?.session_lock_minutes}
           warningDismissed={userProfile?.session_warning_dismissed}

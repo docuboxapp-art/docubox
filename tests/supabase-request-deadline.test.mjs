@@ -2,6 +2,33 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createAnonClient, fetchWithRequestDeadline } from '../src/lib/supabase/server.ts';
 import { isDefinitivelyInvalidAuthToken } from '../src/lib/supabase/auth-verification.ts';
+import { AUTH_SESSION_TIMEOUT_MS } from '../src/lib/supabase/password-auth-fetch.ts';
+import { withSessionActionDeadline } from '../src/lib/security/session-action-deadline.ts';
+
+test('a session action times out even when the client never settles after abort', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let signal;
+  const action = withSessionActionDeadline((operationSignal) => {
+    signal = operationSignal;
+    return new Promise(() => {});
+  });
+  const rejected = assert.rejects(action, { name: 'TimeoutError' });
+  t.mock.timers.tick(AUTH_SESSION_TIMEOUT_MS);
+  await rejected;
+  assert.equal(signal.aborted, true);
+});
+
+test('a completed session action clears its deadline', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let signal;
+  const result = await withSessionActionDeadline(async (operationSignal) => {
+    signal = operationSignal;
+    return 'confirmed';
+  });
+  assert.equal(result, 'confirmed');
+  t.mock.timers.tick(AUTH_SESSION_TIMEOUT_MS);
+  assert.equal(signal.aborted, false);
+});
 
 test('a request-scoped deadline aborts stalled Supabase calls', async () => {
   const originalFetch = globalThis.fetch;
