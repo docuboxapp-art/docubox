@@ -29,13 +29,11 @@ const TERMINAL_STATUSES_CAPITALIZED = ['Firmado', 'Rechazado', 'Aprobado', 'Canc
 const DASHBOARD_PARTICIPATION_SELECT = `
   id,
   documento_id,
-  owner_id,
   nombre,
   estado,
   priority,
   es_urgente,
   fecha_vencimiento,
-  tiene_vencimiento,
   created_at,
   participantes
 `;
@@ -227,6 +225,9 @@ export async function GET(request: NextRequest) {
         .select(columns)
         .is('deleted_at', null)
         .order('created_at', { ascending: false });
+      // Empty arrays cannot match a participant. The authenticated query still
+      // applies RLS, and the route still checks identity and visibility below.
+      if (dashboardSummary) query = query.neq('participantes', '[]');
       if (excludeOwned) query = query.neq('owner_id', userId);
       return query;
     };
@@ -319,11 +320,6 @@ export async function GET(request: NextRequest) {
         parts.find((p: any) => (p.email ?? '').toLowerCase() === userEmail) ??
         parts.find((p: any) => p.user_id === userId);
 
-      const totalSigs = parts.length;
-      const doneSigs = parts.filter((p: any) =>
-        isTerminalSubEstado(p.sub_estado ?? p.status ?? '')
-      ).length;
-
       // Map estado to frontend status
       let status: string;
       switch (doc.estado) {
@@ -376,6 +372,11 @@ export async function GET(request: NextRequest) {
           mySignatureStatus: myParticipationStatus,
         };
       }
+
+      const totalSigs = parts.length;
+      const doneSigs = parts.filter((p: any) =>
+        isTerminalSubEstado(p.sub_estado ?? p.status ?? '')
+      ).length;
 
       const myRol = myEntry?.rol ?? myEntry?.role ?? myEntry?.rolDocumento ?? undefined;
       const myActo = myEntry?.acto ?? myEntry?.action ?? undefined;

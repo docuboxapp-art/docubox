@@ -162,10 +162,11 @@ test('dashboard avoids visible auth placeholders and repeated token-refresh load
   assert.match(modulesSource, /\[supabase, userId\]/);
   assert.doesNotMatch(topNavSource, /wsLoading\s*\?\s*'Cargando\.\.\.'/);
   assert.match(topNavSource, /\}, \[userId\]\);/);
-  assert.match(
-    activitySource,
-    /const \[docsResult, participationResult, alertResult\] = await Promise\.all\(/
-  );
+  assert.match(activitySource, /useAuditRead\(readOwnedActivity, canRead, scope, refreshRevision\)/);
+  assert.match(activitySource, /useAuditRead\(readParticipantActivity, canRead, scope, refreshRevision\)/);
+  assert.match(activitySource, /useAuditRead\(readExpirationAlerts, canRead, scope, refreshRevision\)/);
+  assert.match(activitySource, /const activityLoading = ownedActivity\.loading \|\| participantActivity\.loading/);
+  assert.match(activitySource, /const activeTabLoading = activeTab === 'actividad' \? activityLoading : alerts\.loading/);
 });
 
 test('login loads alternative methods on demand and the server checks requirements in one RPC', () => {

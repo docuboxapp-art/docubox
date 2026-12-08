@@ -32,22 +32,6 @@ import { DEFAULT_TABLE_PAGE_SIZE, shouldShowTablePagination } from '@/lib/worksp
 
 type TimeFilter = 'hoy' | '7dias' | '30dias' | '90dias' | 'todos';
 
-interface AuditEvent {
-  id: string;
-  action_code: string;
-  action_category: string;
-  action_description_es: string;
-  action_result: 'exitoso' | 'fallido' | 'parcial' | 'pendiente';
-  actor_name: string | null;
-  actor_email: string | null;
-  actor_role: string;
-  document_status_at_action: string | null;
-  is_legal_event: boolean;
-  action_at: string;
-  document_id: string;
-  document_name?: string;
-}
-
 interface ExpirationAlert {
   id: string;
   nombre: string;
@@ -236,11 +220,51 @@ const TIME_LABELS: Record<TimeFilter, string> = {
   todos: 'Todo el historial',
 };
 
+function useAuditRead<T>(
+  read: (signal: AbortSignal) => Promise<T>,
+  enabled: boolean,
+  scope: string,
+  revision: number
+) {
+  const [snapshot, setSnapshot] = useState<{
+    read: typeof read;
+    scope: string;
+    revision: number;
+    data: T | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!enabled) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      const data = await read(controller.signal).catch(() => null);
+      if (controller.signal.aborted) return;
+      setSnapshot((previous) => ({
+        read,
+        scope,
+        revision,
+        data: data ?? (previous?.read === read && previous.scope === scope ? previous.data : null),
+      }));
+    }, 0);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [enabled, read, revision, scope]);
+
+  const sameScope = snapshot?.scope === scope;
+  const current = sameScope && snapshot.read === read;
+  return {
+    data: sameScope ? snapshot.data : null,
+    loading: !current || snapshot.revision !== revision,
+  };
+}
+
 // ─── Component ────────────────────────────────────────────────────────────────
 
 export default function ActivityAuditLog({ deferOffscreenLoad = false }: { deferOffscreenLoad?: boolean }) {
   const { user } = useAuth();
-  const { activeWorkspace } = useWorkspace();
+  const { activeWorkspace, loading: workspaceLoading } = useWorkspace();
   const userId = user?.id ?? '';
   const userEmail = user?.email ?? '';
   const workspaceId = activeWorkspace?.id ?? '';
@@ -258,11 +282,7 @@ export default function ActivityAuditLog({ deferOffscreenLoad = false }: { defer
     return () => observer.disconnect();
   }, [canLoad]);
 
-  const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
-  const [auditLogEntries, setAuditLogEntries] = useState<AuditLogEntry[]>([]);
-  const [expirationAlerts, setExpirationAlerts] = useState<ExpirationAlert[]>([]);
-  const [loading, setLoading] = useState(true);
-
+  const [refreshRevision, setRefreshRevision] = useState(0);
   const [timeFilter, setTimeFilter] = useState<TimeFilter>('30dias');
   const [searchQuery, setSearchQuery] = useState('');
   const [showTimeDropdown, setShowTimeDropdown] = useState(false);
@@ -270,11 +290,7 @@ export default function ActivityAuditLog({ deferOffscreenLoad = false }: { defer
   const [auditPage, setAuditPage] = useState(1);
   const [auditPageSize, setAuditPageSize] = useState<10 | 30 | 50 | 100>(DEFAULT_TABLE_PAGE_SIZE);
 
-  const loadData = useCallback(async () => {
-    if (!userId) return;
-    setLoading(true);
-
-    // Time range calculation
+  const readOwnedActivity = useCallback(async (signal: AbortSignal) => {
     const now = new Date();
     let fromDate: Date | null = null;
     if (timeFilter === 'hoy') {
@@ -288,142 +304,126 @@ export default function ActivityAuditLog({ deferOffscreenLoad = false }: { defer
       fromDate = new Date(now.getTime() - 90 * 86400000);
     }
 
-    try {
-      // 1. Load activity: document-related events only (no login/access logs)
-      const activityEntries: AuditLogEntry[] = [];
+    let query = supabase
+      .from('documentos')
+      .select('id, nombre, estado, created_at, updated_at')
+      .eq('owner_id', userId)
+      .order('updated_at', { ascending: false })
+      .limit(30);
+    if (fromDate) query = query.gte('created_at', fromDate.toISOString());
+    const { data } = await query.abortSignal(signal);
 
-      // 1a. Document lifecycle events from documentos table (owned by user)
-      let docsQuery = supabase
-        .from('documentos')
-        .select('id, nombre, estado, created_at, updated_at, ultimo_paso')
-        .eq('owner_id', userId)
-        .order('updated_at', { ascending: false })
-        .limit(30);
-      if (fromDate) docsQuery = docsQuery.gte('created_at', fromDate.toISOString());
-
-      const participationQuery = supabase
-        .from('documentos')
-        .select('id, nombre, participantes, updated_at')
-        .neq('owner_id', userId)
-        .not('participantes', 'is', null)
-        .order('updated_at', { ascending: false })
-        .limit(20);
-
-      const alertQuery = workspaceId
-        ? supabase
-            .from('documentos')
-            .select('id, nombre, fecha_vencimiento, estado')
-            .eq('workspace_id', workspaceId)
-            .not('fecha_vencimiento', 'is', null)
-            .in('estado', ['en_proceso', 'en_espera', 'borrador'])
-            .order('fecha_vencimiento', { ascending: true })
-        : Promise.resolve({ data: [], error: null });
-
-      const [docsResult, participationResult, alertResult] = await Promise.all([
-        docsQuery,
-        participationQuery,
-        alertQuery,
-      ]);
-      const docsData = docsResult.data;
-      if (docsData) {
-        for (const doc of docsData) {
-          // Creation event
-          if (!fromDate || new Date(doc.created_at) >= fromDate) {
-            activityEntries.push({
-              id: `doc_created_${doc.id}`,
-              accion: 'Documento creado',
-              documento_nombre: doc.nombre || doc.id,
-              documento_id: doc.id,
-              created_at: doc.created_at,
-            });
-          }
-          // State change event (if updated_at differs from created_at)
-          if (doc.updated_at && doc.updated_at !== doc.created_at) {
-            const estadoLabel: Record<string, string> = {
-              borrador: 'Guardado como borrador',
-              en_proceso: 'Documento enviado a participantes',
-              en_espera: 'Documento en espera de firma',
-              completado: 'Documento completado',
-              rechazado: 'Documento rechazado',
-              cancelado: 'Documento cancelado',
-              vencido: 'Documento vencido',
-            };
-            activityEntries.push({
-              id: `doc_updated_${doc.id}`,
-              accion: estadoLabel[doc.estado] || `Estado actualizado: ${doc.estado}`,
-              documento_nombre: doc.nombre || doc.id,
-              documento_id: doc.id,
-              created_at: doc.updated_at,
-            });
-          }
-        }
+    const events: AuditLogEntry[] = [];
+    for (const doc of data ?? []) {
+      if (!fromDate || new Date(doc.created_at) >= fromDate) {
+        events.push({
+          id: 'doc_created_' + doc.id,
+          accion: 'Documento creado',
+          documento_nombre: doc.nombre || doc.id,
+          documento_id: doc.id,
+          created_at: doc.created_at,
+        });
       }
-
-      // 1b. Participation events (documents where user is a participant)
-      const partDocs = participationResult.data;
-      if (partDocs) {
-        for (const doc of partDocs) {
-          const parts: any[] = Array.isArray(doc.participantes) ? doc.participantes : [];
-          const myPart = parts.find((p: any) => p.user_id === userId || p.email === userEmail);
-          if (myPart && myPart.sub_estado && myPart.sub_estado !== 'sin_revisar') {
-            const subEstadoLabel: Record<string, string> = {
-              en_revision: 'Documento revisado',
-              firmo: 'Documento firmado',
-              rechazo: 'Documento rechazado',
-              aprobo: 'Documento aprobado',
-              cancelo: 'Participación cancelada',
-            };
-            activityEntries.push({
-              id: `part_${doc.id}_${myPart.sub_estado}`,
-              accion: subEstadoLabel[myPart.sub_estado] || `Participación: ${myPart.sub_estado}`,
-              documento_nombre: doc.nombre || doc.id,
-              documento_id: doc.id,
-              created_at: doc.updated_at,
-            });
-          }
-        }
+      if (doc.updated_at && doc.updated_at !== doc.created_at) {
+        const estadoLabel: Record<string, string> = {
+          borrador: 'Guardado como borrador',
+          en_proceso: 'Documento enviado a participantes',
+          en_espera: 'Documento en espera de firma',
+          completado: 'Documento completado',
+          rechazado: 'Documento rechazado',
+          cancelado: 'Documento cancelado',
+          vencido: 'Documento vencido',
+        };
+        events.push({
+          id: 'doc_updated_' + doc.id,
+          accion: estadoLabel[doc.estado] || 'Estado actualizado: ' + doc.estado,
+          documento_nombre: doc.nombre || doc.id,
+          documento_id: doc.id,
+          created_at: doc.updated_at,
+        });
       }
-
-      // Sort all activity entries by date descending and deduplicate
-      const seen = new Set<string>();
-      const uniqueEntries = activityEntries
-        .filter((e) => {
-          if (seen.has(e.id)) return false;
-          seen.add(e.id);
-          return true;
-        })
-        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
-        .slice(0, 80);
-      setAuditLogEntries(uniqueEntries);
-
-      // 2. Load expiration alerts from documentos
-      if (workspaceId) {
-        const { data: alertData, error: alertError } = alertResult;
-        if (!alertError && alertData) {
-          const alerts: ExpirationAlert[] = alertData.map((d: any) => ({
-            id: d.id,
-            nombre: d.nombre || 'Sin nombre',
-            fecha_vencimiento: d.fecha_vencimiento,
-            estado: d.estado,
-            daysLeft: getDaysLeft(d.fecha_vencimiento),
-          }));
-          setExpirationAlerts(alerts);
-        }
-      }
-    } catch (_) {
-      // silent
-    } finally {
-      setLoading(false);
     }
-  }, [supabase, timeFilter, userEmail, userId, workspaceId]);
+    return events;
+  }, [supabase, timeFilter, userId]);
 
-  useEffect(() => {
-    if (!canLoad) return;
-    const timer = window.setTimeout(() => {
-      void loadData();
-    }, 0);
-    return () => window.clearTimeout(timer);
-  }, [canLoad, loadData]);
+  const readParticipantActivity = useCallback(async (signal: AbortSignal) => {
+    const { data } = await supabase
+      .from('documentos')
+      .select('id, nombre, participantes, updated_at')
+      .neq('owner_id', userId)
+      .not('participantes', 'is', null)
+      .order('updated_at', { ascending: false })
+      .limit(20)
+      .abortSignal(signal);
+
+    const events: AuditLogEntry[] = [];
+    for (const doc of data ?? []) {
+      const parts: any[] = Array.isArray(doc.participantes) ? doc.participantes : [];
+      const myPart = parts.find((p: any) => p.user_id === userId || p.email === userEmail);
+      if (myPart && myPart.sub_estado && myPart.sub_estado !== 'sin_revisar') {
+        const subEstadoLabel: Record<string, string> = {
+          en_revision: 'Documento revisado',
+          firmo: 'Documento firmado',
+          rechazo: 'Documento rechazado',
+          aprobo: 'Documento aprobado',
+          cancelo: 'Participación cancelada',
+        };
+        events.push({
+          id: 'part_' + doc.id + '_' + myPart.sub_estado,
+          accion: subEstadoLabel[myPart.sub_estado] || 'Participación: ' + myPart.sub_estado,
+          documento_nombre: doc.nombre || doc.id,
+          documento_id: doc.id,
+          created_at: doc.updated_at,
+        });
+      }
+    }
+    return events;
+  }, [supabase, userEmail, userId]);
+
+  const readExpirationAlerts = useCallback(async (signal: AbortSignal): Promise<ExpirationAlert[]> => {
+    if (!workspaceId) return [];
+    const { data, error } = await supabase
+      .from('documentos')
+      .select('id, nombre, fecha_vencimiento, estado')
+      .eq('workspace_id', workspaceId)
+      .not('fecha_vencimiento', 'is', null)
+      .in('estado', ['en_proceso', 'en_espera', 'borrador'])
+      .order('fecha_vencimiento', { ascending: true })
+      .abortSignal(signal);
+    if (error) throw error;
+
+    return (data ?? []).map((doc) => ({
+      id: doc.id,
+      nombre: doc.nombre || 'Sin nombre',
+      fecha_vencimiento: doc.fecha_vencimiento,
+      estado: doc.estado,
+      daysLeft: getDaysLeft(doc.fecha_vencimiento),
+    }));
+  }, [supabase, workspaceId]);
+
+  // Only the owned-document read depends on the activity period.
+  const canRead = Boolean(userId) && !workspaceLoading && canLoad;
+  const scope = userId + ':' + workspaceId;
+  const ownedActivity = useAuditRead(readOwnedActivity, canRead, scope, refreshRevision);
+  const participantActivity = useAuditRead(readParticipantActivity, canRead, scope, refreshRevision);
+  const alerts = useAuditRead(readExpirationAlerts, canRead, scope, refreshRevision);
+  const activityLoading = ownedActivity.loading || participantActivity.loading;
+  const loading = activityLoading || alerts.loading;
+  const activeTabLoading = activeTab === 'actividad' ? activityLoading : alerts.loading;
+
+  const expirationAlerts = alerts.data ?? [];
+  const auditLogEntries = useMemo(() => {
+    if (activityLoading && (!ownedActivity.data || !participantActivity.data)) return [];
+    const seen = new Set<string>();
+    return [...(ownedActivity.data ?? []), ...(participantActivity.data ?? [])]
+      .filter((event) => {
+        if (seen.has(event.id)) return false;
+        seen.add(event.id);
+        return true;
+      })
+      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+      .slice(0, 80);
+  }, [activityLoading, ownedActivity.data, participantActivity.data]);
 
   // ─── Filtered data ──────────────────────────────────────────────────────────
 
@@ -451,7 +451,7 @@ export default function ActivityAuditLog({ deferOffscreenLoad = false }: { defer
         <div className="flex items-center justify-between flex-wrap gap-3">
           <h2 className="text-sm font-600 text-slate-950">Bitácora de actividad y auditoría</h2>
           <button
-            onClick={loadData}
+            onClick={() => setRefreshRevision((revision) => revision + 1)}
             disabled={loading}
             className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-600 text-slate-600 transition-colors hover:border-slate-300 hover:bg-slate-50 disabled:opacity-50"
           >
@@ -563,7 +563,7 @@ export default function ActivityAuditLog({ deferOffscreenLoad = false }: { defer
 
       {/* Content */}
       <div className="divide-y divide-slate-100">
-        {loading ? (
+        {activeTabLoading ? (
           <div className="flex items-center justify-center gap-2 py-10">
             <svg
               className="animate-spin h-4 w-4 text-primary"
